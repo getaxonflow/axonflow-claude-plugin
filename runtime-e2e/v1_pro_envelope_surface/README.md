@@ -1,7 +1,7 @@
-# Runtime E2E — V1 Plugin Pro envelope surface
+# Runtime E2E — upgrade envelope surface
 
 Verifies that the Claude Code plugin's REAL upgrade-prompt helper surfaces
-the V1 Plugin Pro structured upgrade envelope and honours the back-off
+the upgrade structured upgrade envelope and honours the back-off
 deadline carried in the response.
 
 ## What this test exercises
@@ -24,10 +24,10 @@ Wire contract under test (locked in
     "tier": "Free",
     "limit": 200,
     "upgrade": {
-      "tier": "Pro",
-      "wording": "Daily limit reached on Free tier (200 events). Pro raises this to 2,000/day. Resets at midnight UTC.",
+      "tier": "HostedStarter",
+      "wording": "Daily limit reached on Free tier (200 events). Hosted Starter replaces the daily limit with a monthly allowance. Resets at midnight UTC.",
       "compare_url": "https://getaxonflow.com/pricing/",
-      "buy_url": "https://buy.stripe.com/bJe28qbztcdVchjdkw8k800"
+      "buy_url": "https://getaxonflow.com/pricing/"
     }
   }
   ```
@@ -37,7 +37,7 @@ Wire contract under test (locked in
 
 ## Why this drives the helper directly (not the full hook)
 
-The agent emits the V1 Plugin Pro 429 envelope on
+The agent emits the upgrade 429 envelope on
 `/api/v1/audit/tool-call` (and other apiAuthMiddleware-routed paths).
 The plugin's hooks call `/api/v1/mcp-server` which authenticates via
 `authenticateMCPServerRequest` and currently does NOT route through
@@ -68,8 +68,9 @@ for the follow-up note.
    credentials → `apiAuthMiddleware` fires `writeRateLimitError` and
    the response body is the V1 envelope. Capture it.
 4. Assert the wire envelope shape: `limit_type=daily_quota`,
-   `tier=Free`, locked wording phrase `Pro raises this to 2,000/day`,
-   canonical buy URL, and the three locked response headers
+   `tier=Free`, locked wording phrase `Hosted Starter replaces the daily limit`,
+   canonical buy URL, `upgrade.tier` of `HostedStarter` (or `Pro` from an
+   older server), and the three locked response headers
    (`X-Axonflow-Tier-Limit`, `X-Axonflow-Upgrade-URL`, `Retry-After`).
 5. Source `scripts/upgrade-prompt.sh` and call
    `axonflow_handle_envelope_response` against the captured wire body +

@@ -116,16 +116,9 @@ AUTH="${AXONFLOW_AUTH:-}"
 resolve_self_hosted_auth
 AUTH="${AXONFLOW_AUTH:-}"
 
-# V1 paid Pro tier (axonflow-enterprise PR #1850): resolve the license token
-# from env (AXONFLOW_LICENSE_TOKEN — wins) or ~/.config/axonflow/license-token.json
-# (written by `/axonflow-login --token <AXON-...>`). When present, the plugin
-# sends it as X-License-Token on every governed agent request so the agent's
-# PluginClaimMiddleware enriches the request context with Pro-tier metadata
-# (retention, quota, …). Free tier is unaffected — the header is simply
-# absent and the middleware passes through (PluginClaimContext == nil).
-# shellcheck disable=SC1091
-. "${SCRIPT_DIR}/license-token.sh"
-resolve_license_token
+# The retired Plugin Pro licence token (AXONFLOW_LICENSE_TOKEN or
+# ~/.config/axonflow/license-token.json) is ignored and X-License-Token is
+# never sent: the platform grants nothing for it.
 
 # ADR-050 §4: every governed request to the agent carries X-Axonflow-Client
 # so the agent can derive request scope (plugin) and validate it against the
@@ -133,7 +126,7 @@ resolve_license_token
 # shellcheck disable=SC1091
 . "${SCRIPT_DIR}/client-header.sh"
 
-# V1 Plugin Pro upgrade-prompt envelope handling (umbrella
+# Upgrade-prompt envelope handling (umbrella
 # axonflow-enterprise#1958). Provides axonflow_throttle_active +
 # axonflow_handle_envelope_response. See scripts/upgrade-prompt.sh.
 # shellcheck disable=SC1091
@@ -165,20 +158,6 @@ AUTH_HEADER+=(-H "X-Axonflow-Client: ${AXONFLOW_CLIENT_HEADER}")
 . "${SCRIPT_DIR}/pep-handshake.sh"
 if [ -n "${AXONFLOW_PEP_HANDSHAKE:-}" ]; then
   AUTH_HEADER+=(-H "X-Axonflow-PEP-Handshake: ${AXONFLOW_PEP_HANDSHAKE}")
-fi
-# X-License-Token is appended to AUTH_HEADER so it ships on every curl call
-# below — both the check_policy POST and the audit_tool_call POST. PR #1850
-# defined PluginClaimMiddleware; whichever routes the platform mounts it
-# on will then read the header and enrich the request context. Routes
-# that don't read it ignore the extra header (HTTP servers are required
-# to tolerate unknown headers), so the plugin can send it consistently
-# without coordinating mount points.
-if [ -n "${AXONFLOW_LICENSE_TOKEN:-}" ]; then
-  AUTH_HEADER+=(-H "X-License-Token: ${AXONFLOW_LICENSE_TOKEN}")
-  # Mode-clarity canary extension — surface "Pro tier active" so the
-  # operator sees a paid token is in play. Stamp on stderr only — stdout is
-  # the hook protocol and any byte there breaks Claude Code's parser.
-  echo "[AxonFlow] Pro tier active (X-License-Token configured)" >&2
 fi
 
 # Per-developer identity (issue #2754; hardened per #2836). Resolve
@@ -301,7 +280,7 @@ if [ -z "$STATEMENT" ] || [ "$STATEMENT" = "null" ] || [ "$STATEMENT" = "{}" ]; 
   exit 0
 fi
 
-# V1 Plugin Pro back-off: when a recent governed call returned a 429/403
+# Upgrade-envelope back-off: when a recent governed call returned a 429/403
 # envelope, the throttle-until stamp suppresses outbound traffic until the
 # envelope's resets_at deadline. While a hosted Free-tier limit holds, the
 # tool call is DENIED with the limit named (the upgrade prompt was surfaced
@@ -322,7 +301,7 @@ fi
 # Self-hosted keeps its historical fail-open behavior on transport failures.
 # Hosted requires an observed decision before the tool can run.
 #
-# V1 Plugin Pro: capture HTTP status + headers + body separately so the
+# Upgrade envelope: capture HTTP status + headers + body separately so the
 # envelope handler can detect 429 / 403 and stamp the throttle deadline
 # before we fall through to the JSON-RPC parser.
 PRECHECK_BODY=$(mktemp)
@@ -361,7 +340,7 @@ if [ "$CURL_EXIT" -ne 0 ]; then
   exit 0
 fi
 
-# Detect the V1 Plugin Pro envelope on 429 / 403. When present, the helper
+# Detect the upgrade envelope on 429 / 403. When present, the helper
 # stamps throttle-until + emits the upgrade prompt to stderr, and the tool
 # call is DENIED: over a hosted Free-tier limit is deny with the visible
 # upgrade prompt, not governance off (ruled 2026-09-14; reversible here).

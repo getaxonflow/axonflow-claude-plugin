@@ -8,9 +8,9 @@
 # /api/v1/dynamic-policies REST endpoint does NOT enforce this cap
 # (it's a plugin-runtime gate by design).
 #
-# This test does NOT yet exercise the Pro-token unlock path — needs a
-# real plugin_user_licenses DB row, normally seeded by the Stripe
-# webhook flow. See plugin-pro-limits-with-token (follow-on).
+# Plugin Pro and its licence-token unlock path are retired; the paid Hosted
+# plan is Hosted Starter, bought in the AxonFlow portal. This suite covers the
+# Free-tier cap only.
 
 set -uo pipefail
 

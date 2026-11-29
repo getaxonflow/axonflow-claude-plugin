@@ -6,8 +6,8 @@
 # The plugin authenticates to a self-hosted / Enterprise agent with HTTP Basic
 # auth: base64("<org_id>:<license_key>") in the Authorization header. Until now
 # the ONLY source for that credential was the AXONFLOW_AUTH env var — unlike
-# Community-SaaS (durably cached in ~/.config/axonflow/try-registration.json)
-# and Pro (~/.config/axonflow/license-token.json). That single-source design
+# Community-SaaS (durably cached in ~/.config/axonflow/try-registration.json).
+# That single-source design
 # had two failure modes a design partner hit on a real Enterprise install:
 #
 #   1. When AXONFLOW_AUTH did not reach a subprocess (env divergence between
@@ -53,7 +53,7 @@ axonflow_normalize_basic_auth() {
 }
 
 # load_self_hosted_auth_from_file <file> — read the on-disk base64 credential,
-# enforce 0600 perms (same posture as the try-registration.json / license-token
+# enforce 0600 perms (same posture as the try-registration.json / user-token
 # loaders), and export AXONFLOW_AUTH. Returns 1 (without exporting) on any
 # problem so the caller can fall through cleanly.
 load_self_hosted_auth_from_file() {

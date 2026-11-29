@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# V1 Plugin Pro upgrade-prompt envelope handling (umbrella getaxonflow/axonflow-enterprise#1958).
+# Upgrade-prompt envelope handling (umbrella getaxonflow/axonflow-enterprise#1958).
 #
 # Sourceable helpers used by the plugin's hook scripts to:
-#   1. Detect the V1 Plugin Pro structured envelope on 429 / 403 responses
+#   1. Detect the structured upgrade envelope on 429 / 403 responses
 #      from the AxonFlow agent.
 #   2. Surface the envelope's upgrade.wording to the operator on stderr,
 #      with a once-per-day stamp so the message doesn't spam every hook.
@@ -143,8 +143,19 @@ _axonflow_iso8601_to_epoch() {
   return 1
 }
 
+# axonflow_upgrade_plan_label <upgrade.tier>
+#   Display name for the envelope's upgrade.tier. Older servers send "Pro" and
+#   current ones send "HostedStarter"; both name the one paid Hosted plan, so
+#   both display as "Hosted Starter". Display only: nothing branches on it.
+axonflow_upgrade_plan_label() {
+  case "${1:-}" in
+    ""|Pro|HostedStarter|Hosted\ Starter) echo "Hosted Starter" ;;
+    *) echo "$1" ;;
+  esac
+}
+
 # axonflow_handle_envelope_response <http_code> <body_file> <headers_file>
-#   Detects the V1 Plugin Pro structured envelope on the response and, when
+#   Detects the structured upgrade envelope on the response and, when
 #   present:
 #     - Emits upgrade.wording + buy URL to stderr (gated by once-per-day stamp)
 #     - Stamps the throttle-until file so subsequent hooks answer locally
@@ -177,7 +188,8 @@ axonflow_handle_envelope_response() {
   #  (b) JSON-RPC wrapped (403 returned via /api/v1/mcp-server tools/call
   #      gates): `{ "result": { "content": [ {"type":"text","text":"<json>"}],
   #      "isError": true } }` where the text payload is the envelope.
-  local limit_type wording buy_url resets_at
+  local limit_type wording buy_url compare_url upgrade_tier resets_at
+  local envelope=""
   limit_type=$(jq -r '.limit_type // empty' "$body_file" 2>/dev/null)
   if [ -z "$limit_type" ]; then
     # Try the JSON-RPC wrapped shape.
@@ -185,14 +197,17 @@ axonflow_handle_envelope_response() {
     wrapped=$(jq -r '.result.content[0].text // empty' "$body_file" 2>/dev/null)
     if [ -n "$wrapped" ]; then
       limit_type=$(echo "$wrapped" | jq -r '.limit_type // empty' 2>/dev/null)
-      wording=$(echo "$wrapped" | jq -r '.upgrade.wording // .error // empty' 2>/dev/null)
-      buy_url=$(echo "$wrapped" | jq -r '.upgrade.buy_url // empty' 2>/dev/null)
-      resets_at=$(echo "$wrapped" | jq -r '.resets_at // empty' 2>/dev/null)
+      envelope="$wrapped"
     fi
   else
-    wording=$(jq -r '.upgrade.wording // .error // empty' "$body_file" 2>/dev/null)
-    buy_url=$(jq -r '.upgrade.buy_url // empty' "$body_file" 2>/dev/null)
-    resets_at=$(jq -r '.resets_at // empty' "$body_file" 2>/dev/null)
+    envelope=$(cat "$body_file" 2>/dev/null)
+  fi
+  if [ -n "$envelope" ]; then
+    wording=$(echo "$envelope" | jq -r '.upgrade.wording // .error // empty' 2>/dev/null)
+    buy_url=$(echo "$envelope" | jq -r '.upgrade.buy_url // empty' 2>/dev/null)
+    compare_url=$(echo "$envelope" | jq -r '.upgrade.compare_url // empty' 2>/dev/null)
+    upgrade_tier=$(echo "$envelope" | jq -r '.upgrade.tier // empty' 2>/dev/null)
+    resets_at=$(echo "$envelope" | jq -r '.resets_at // empty' 2>/dev/null)
   fi
 
   if [ -z "$limit_type" ]; then
@@ -201,7 +216,8 @@ axonflow_handle_envelope_response() {
 
   # Stamp the throttle-until deadline. Prefer the envelope's resets_at (when
   # present); fall back to the Retry-After header. For object-count limits
-  # (active_policies) and binary feature gates (feature_pro_only) neither
+  # (active_policies) and binary feature gates (limit_type feature_pro_only,
+  # still the wire name for a Hosted Starter feature) neither
   # is set — use a short cooldown so we don't hammer the agent on retries.
   _axonflow_ensure_cache_dir
   local deadline_epoch=""
@@ -226,14 +242,17 @@ axonflow_handle_envelope_response() {
   # immediately even when the prompt is suppressed.
   if _axonflow_should_show_prompt_today; then
     if [ -z "$wording" ]; then
-      wording="Free tier limit reached on AxonFlow. Pro removes this cap."
+      wording="Free tier limit reached on AxonFlow. Hosted Starter raises the limits for hosted governance."
     fi
     if [ -z "$buy_url" ]; then
-      buy_url="https://getaxonflow.com/pricing/"
+      buy_url="${compare_url:-https://getaxonflow.com/pricing/}"
     fi
     {
       echo "[AxonFlow] ${wording}"
-      echo "[AxonFlow] Upgrade: ${buy_url}"
+      echo "[AxonFlow] Upgrade to $(axonflow_upgrade_plan_label "$upgrade_tier"): ${buy_url}"
+      if [ -n "$compare_url" ] && [ "$compare_url" != "$buy_url" ]; then
+        echo "[AxonFlow] Compare plans: ${compare_url}"
+      fi
     } >&2
   fi
   return 0
@@ -300,8 +319,8 @@ axonflow_throttle_limit_type() {
 # Over a hosted Free-tier limit a governed tool call is DENIED with the limit
 # named and the upgrade prompt shown, not run ungoverned (ruled 2026-09-14;
 # reversible by making the callers exit 0 again).
-AXONFLOW_LIMIT_DENY_REASON="AxonFlow governance blocked: this AxonFlow tenant has reached its Free-tier limit, so tool calls are blocked until the limit resets. Pro removes this cap: https://getaxonflow.com/pricing/"
-AXONFLOW_LIMIT_POST_ALERT="GOVERNANCE ALERT: AxonFlow could not check this tool output (this AxonFlow tenant has reached its Free-tier limit). Do not use or reference the output in your response until it can be checked. Pro removes this cap: https://getaxonflow.com/pricing/"
+AXONFLOW_LIMIT_DENY_REASON="AxonFlow governance blocked: this AxonFlow tenant has reached its Free-tier limit, so tool calls are blocked until the limit resets. Hosted Starter raises the limits: https://getaxonflow.com/pricing/"
+AXONFLOW_LIMIT_POST_ALERT="GOVERNANCE ALERT: AxonFlow could not check this tool output (this AxonFlow tenant has reached its Free-tier limit). Do not use or reference the output in your response until it can be checked. Hosted Starter raises the limits: https://getaxonflow.com/pricing/"
 
 # axonflow_handle_envelope_text gives an envelope that arrived as a tool
 # RESULT's text (HTTP 200) the same handling as a 429/403 body: the throttle

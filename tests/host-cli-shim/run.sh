@@ -10,17 +10,17 @@
 # hook scripts in the order the host would, with the same JSON-on-stdin
 # event contract Claude Code uses (PreToolUse → tool → PostToolUse).
 #
-# What it asserts (across three tier scenarios — Free, Pro/env, Pro/file):
+# What it asserts (Free, plus a retired Plugin Pro token in env and on disk):
 #
 #   1. PreToolUse hook fires for a Bash tool call and the captured agent
-#      request includes (or omits) X-License-Token according to tier.
+#      request never includes X-License-Token (Plugin Pro is retired; the
+#      token is ignored even when AXONFLOW_LICENSE_TOKEN or a 0600
+#      license-token.json is present).
 #   2. PostToolUse hook fires after the tool "succeeds" and the captured
-#      agent request includes (or omits) X-License-Token according to tier.
+#      agent request likewise omits X-License-Token.
 #   3. The headersHelper from .mcp.json — invoked once per host MCP-session
-#      bootstrap — emits a header set that includes X-License-Token when a
-#      Pro license is present, plus X-Axonflow-Client on every tier. The
-#      pre-existing inline-bash headersHelper used to drop X-License-Token
-#      (claude#56). The .mcp.json now INLINES a self-contained header resolver
+#      bootstrap — emits X-Axonflow-Client on every scenario and never
+#      X-License-Token. The .mcp.json INLINES a self-contained header resolver
 #      directly in the headersHelper field (Claude Code does not expand
 #      ${CLAUDE_PLUGIN_ROOT} there); this shim extracts and runs that inline.
 #   4. Free-tier scenario: NO captured request carries X-License-Token.
@@ -294,9 +294,11 @@ else
 fi
 
 # ---------------------------------------------------------------------------
-# 6. Scenario B — Pro tier (env-supplied token)
+# 6. Scenario B — retired Plugin Pro token in the environment
 # ---------------------------------------------------------------------------
-echo "--- scenario: Pro tier (env) ---"
+# Plugin Pro is retired: the platform grants nothing for X-License-Token, so
+# the plugin must not send it even when AXONFLOW_LICENSE_TOKEN is still set.
+echo "--- scenario: retired licence token (env) ---"
 LICENSE_TOKEN="AXON-shim-pro-test-token-must-be-32-chars-long-XYZW"
 reset_captures
 fire_pretooluse "echo benign-pro" >/dev/null
@@ -304,43 +306,34 @@ fire_posttooluse "echo benign-pro" "ok" >/dev/null
 
 LIC_COUNT=$(captured_with_license_token)
 TOTAL_COUNT=$(jq -s 'length' "$CAPTURE_FILE")
-if [ "$LIC_COUNT" -ge 1 ] && [ "$LIC_COUNT" -eq "$TOTAL_COUNT" ]; then
-  pass "Pro/env: ALL $TOTAL_COUNT captured request(s) carry X-License-Token"
+if [ "$TOTAL_COUNT" -ge 1 ] && [ "$LIC_COUNT" -eq 0 ]; then
+  pass "retired/env: NONE of $TOTAL_COUNT captured request(s) carry X-License-Token"
 else
-  fail "Pro/env: $LIC_COUNT of $TOTAL_COUNT captured requests carried X-License-Token (expected all)"
+  fail "retired/env: $LIC_COUNT of $TOTAL_COUNT captured requests carried X-License-Token (expected 0 of >=1)"
 fi
 
-# ADR-050 §4: X-Axonflow-Client ships on EVERY request, including Pro/env.
+# ADR-050 §4: X-Axonflow-Client ships on EVERY request.
 CLIENT_COUNT=$(captured_with_client_header)
 if [ "$CLIENT_COUNT" -eq "$TOTAL_COUNT" ]; then
-  pass "Pro/env: ALL $TOTAL_COUNT captured request(s) carry X-Axonflow-Client"
+  pass "retired/env: ALL $TOTAL_COUNT captured request(s) carry X-Axonflow-Client"
 else
-  fail "Pro/env: $CLIENT_COUNT of $TOTAL_COUNT carried X-Axonflow-Client (expected all)"
+  fail "retired/env: $CLIENT_COUNT of $TOTAL_COUNT carried X-Axonflow-Client (expected all)"
 fi
 
-# Verify the token value is actually the one we set, not a placeholder.
-TOKEN_OBSERVED=$(jq -s -r '.[0].headers["x-license-token"] // empty' "$CAPTURE_FILE")
-[ "$TOKEN_OBSERVED" = "$LICENSE_TOKEN" ] && pass "Pro/env: captured token value matches AXONFLOW_LICENSE_TOKEN" \
-  || fail "Pro/env: captured token '$TOKEN_OBSERVED' != env '$LICENSE_TOKEN'"
-
-# headersHelper assertion for MCP path. .mcp.json inlines a self-contained
-# header resolver that forwards X-License-Token the same way the per-call hooks
-# do, so it ships on the MCP session too.
 HEADERS_PRO=$(invoke_headers_helper)
-if echo "$HEADERS_PRO" | jq -e --arg t "$LICENSE_TOKEN" '."X-License-Token" == $t' >/dev/null 2>&1; then
-  pass "Pro/env: headersHelper forwards X-License-Token"
+if echo "$HEADERS_PRO" | jq -e 'has("X-License-Token") | not' >/dev/null 2>&1; then
+  pass "retired/env: headersHelper omits X-License-Token"
 else
-  fail "Pro/env: headersHelper dropped X-License-Token. got: $HEADERS_PRO"
+  fail "retired/env: headersHelper emitted X-License-Token: $HEADERS_PRO"
 fi
 
 # ---------------------------------------------------------------------------
-# 7. Scenario C — Pro tier (file-based token, mode 0600)
+# 7. Scenario C — retired Plugin Pro token file (mode 0600)
 # ---------------------------------------------------------------------------
-echo "--- scenario: Pro tier (file) ---"
+echo "--- scenario: retired licence token (file) ---"
 LICENSE_TOKEN=""
 TOKEN_FILE="$HOME_DIR/.config/axonflow/license-token.json"
 TOKEN_VALUE="AXON-shim-pro-file-token-must-be-32-chars-PQRS"
-# license-token.sh requires the file to be valid JSON with .token field.
 printf '{"token":"%s"}' "$TOKEN_VALUE" > "$TOKEN_FILE"
 chmod 0600 "$TOKEN_FILE"
 reset_captures
@@ -350,34 +343,29 @@ fire_posttooluse "echo file-pro" "ok" >/dev/null
 
 LIC_COUNT=$(captured_with_license_token)
 TOTAL_COUNT=$(jq -s 'length' "$CAPTURE_FILE")
-if [ "$LIC_COUNT" -ge 1 ] && [ "$LIC_COUNT" -eq "$TOTAL_COUNT" ]; then
-  pass "Pro/file: ALL $TOTAL_COUNT captured request(s) carry X-License-Token"
+if [ "$TOTAL_COUNT" -ge 1 ] && [ "$LIC_COUNT" -eq 0 ]; then
+  pass "retired/file: NONE of $TOTAL_COUNT captured request(s) carry X-License-Token"
 else
-  fail "Pro/file: $LIC_COUNT of $TOTAL_COUNT captured requests carried X-License-Token (expected all)"
+  fail "retired/file: $LIC_COUNT of $TOTAL_COUNT captured requests carried X-License-Token (expected 0 of >=1)"
 fi
 
-# ADR-050 §4: X-Axonflow-Client ships on EVERY request, including Pro/file.
 CLIENT_COUNT=$(captured_with_client_header)
 if [ "$CLIENT_COUNT" -eq "$TOTAL_COUNT" ]; then
-  pass "Pro/file: ALL $TOTAL_COUNT captured request(s) carry X-Axonflow-Client"
+  pass "retired/file: ALL $TOTAL_COUNT captured request(s) carry X-Axonflow-Client"
 else
-  fail "Pro/file: $CLIENT_COUNT of $TOTAL_COUNT carried X-Axonflow-Client (expected all)"
+  fail "retired/file: $CLIENT_COUNT of $TOTAL_COUNT carried X-Axonflow-Client (expected all)"
 fi
 
-TOKEN_OBSERVED=$(jq -s -r '.[0].headers["x-license-token"] // empty' "$CAPTURE_FILE")
-[ "$TOKEN_OBSERVED" = "$TOKEN_VALUE" ] && pass "Pro/file: captured token value matches license-token.json .token" \
-  || fail "Pro/file: captured token '$TOKEN_OBSERVED' != file '$TOKEN_VALUE'"
+HEADERS_FILE=$(invoke_headers_helper)
+if echo "$HEADERS_FILE" | jq -e 'has("X-License-Token") | not' >/dev/null 2>&1; then
+  pass "retired/file: headersHelper omits X-License-Token"
+else
+  fail "retired/file: headersHelper emitted X-License-Token: $HEADERS_FILE"
+fi
 
-# Sanity: a 0644-permission token file is REJECTED with a stderr warning,
-# the captured request omits X-License-Token (matches license-token.sh
-# refusal contract).
-chmod 0644 "$TOKEN_FILE"
-reset_captures
-fire_pretooluse "echo unsafe-perms" >/dev/null
-LIC_COUNT=$(captured_with_license_token)
-[ "$LIC_COUNT" -eq 0 ] && pass "Pro/file: token file with mode 0644 is refused (no X-License-Token on wire)" \
-  || fail "Pro/file: unsafe-perms file STILL forwarded X-License-Token in $LIC_COUNT request(s)"
-chmod 0600 "$TOKEN_FILE"
+# The user's file is ignored, never deleted.
+[ -f "$TOKEN_FILE" ] && pass "retired/file: license-token.json left in place" \
+  || fail "retired/file: license-token.json was removed"
 
 # ---------------------------------------------------------------------------
 # 8. Scenario D — PreToolUse deny path
@@ -394,8 +382,8 @@ else
 fi
 
 # pre-tool-check.sh fires the blocked-attempt audit_tool_call as a backgrounded
-# fire-and-forget curl (line 277) — the hook subshell exits before the request
-# lands. Poll the capture file briefly so the test isn't racy.
+# fire-and-forget curl — the hook subshell exits before the request lands.
+# Poll the capture file briefly so the test isn't racy.
 AUDIT_BLOCKED=0
 for _ in $(seq 1 30); do
   AUDIT_BLOCKED=$(captured_with_tool "audit_tool_call")
@@ -406,8 +394,8 @@ done
   || fail "Deny: blocked attempt did not emit audit_tool_call (got $AUDIT_BLOCKED)"
 
 LIC_COUNT=$(captured_with_license_token)
-[ "$LIC_COUNT" -ge 2 ] && pass "Deny: X-License-Token forwarded on both check_policy AND audit_tool_call" \
-  || fail "Deny: X-License-Token only on $LIC_COUNT request(s) (expected ≥2)"
+[ "$LIC_COUNT" -eq 0 ] && pass "Deny: X-License-Token on neither check_policy nor audit_tool_call" \
+  || fail "Deny: X-License-Token on $LIC_COUNT request(s) (expected 0)"
 
 # ---------------------------------------------------------------------------
 # Summary

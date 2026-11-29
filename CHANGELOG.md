@@ -1,6 +1,26 @@
 # Changelog
 
-## Unreleased
+## [1.15.0] - Unreleased
+
+Plugin Pro is retired on the AxonFlow platform. Hosted Starter, a monthly subscription bought in the AxonFlow portal on Community SaaS, is now the only paid Hosted plan. Servers that have retired Plugin Pro serve a request carrying `X-License-Token` exactly as one without it, so the token grants nothing; this release stops sending it.
+
+### Removed
+
+- **The Plugin Pro licence token is no longer read or sent.** The `X-License-Token` header is gone from the `.mcp.json` `headersHelper`, `scripts/mcp-auth-headers.sh`, and both hooks (`pre-tool-check.sh`, `post-tool-audit.sh`). `AXONFLOW_LICENSE_TOKEN` and `~/.config/axonflow/license-token.json` are ignored. The file is never deleted by the plugin; `/axonflow-status` notes once that it is retired and can be deleted. The `Pro tier active` stderr canary is gone with it.
+- **`scripts/license-token.sh` is removed**, with its unit test `tests/test-license-token-cache-skip.sh` and the runtime suites `runtime-e2e/license-token/` and `runtime-e2e/tier-expiry/`, which only exercised the retired token.
+- **`/axonflow-login <AXON-token>` is removed.** An `AXON-` argument is refused with a pointer to Hosted Starter and nothing is written. `/axonflow-login --self-hosted <org_id> <license_key>` is unchanged.
+
+### Changed
+
+- **Upgrade prompts name Hosted Starter.** The prompt prints the envelope's own wording, then `Upgrade to Hosted Starter: <buy_url>` and, when it differs, `Compare plans: <compare_url>`, both taken from the envelope. `upgrade.tier` of `Pro` (older servers) and `HostedStarter` (current servers) both display as Hosted Starter; nothing branches on the value. The fallback wording and the over-limit deny and alert text no longer mention Pro.
+- **`/axonflow-status` no longer computes a tier from a licence token.** It prints the endpoint, the `client_id`, a `tier=` line deferring to the server (`axonflow_get_tenant_id`), and the upgrade URL with a Hosted Starter pointer. The `license_token=` line and the Stripe `client_id` paste instruction are gone.
+- **The README's Plugin Pro section is replaced** by a short Hosted Starter section; the MCP tool table lists `axonflow_list_hosted_starter_features` (older servers still answer `axonflow_list_pro_features`).
+- `Authorization`, `X-User-Email`, `X-User-Token`, `X-Axonflow-PEP-Handshake` and `X-Axonflow-Client` are unchanged.
+
+### Tests
+
+- New `tests/test-no-license-token-header.sh`: with `AXONFLOW_LICENSE_TOKEN` set and a 0600 token file present, neither the inline `headersHelper` nor `scripts/mcp-auth-headers.sh` emits `X-License-Token`, and `Authorization` and `X-Axonflow-Client` are still sent.
+- `tests/host-cli-shim/run.sh` now asserts that no hook request and no `headersHelper` output carries `X-License-Token` with the token in the environment or on disk; `tests/test-upgrade-prompt.sh` covers both `upgrade.tier` values and the fallback text.
 
 ## [1.14.0] - 2026-11-04
 

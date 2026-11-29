@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# V1 Plugin Pro MCP-tools-invocable runtime proof for the Claude Code plugin.
+# MCP-tools-invocable runtime proof (tenant identity + tier tools) for the Claude Code plugin.
 #
 # Drives the REAL `claude` CLI with the plugin loaded against the live
 # AxonFlow agent at https://try.getaxonflow.com. For each of the 5 V1
-# Pro MCP tools (the differentiators table from PRD §V1), prompts the
+# tenant identity and tier MCP tools, prompts the
 # AI to invoke that tool and asserts:
 #
 #   1. The agent's first MCP tool_use carries `mcp__plugin_axonflow_axonflow__<tool_name>`
@@ -58,13 +58,10 @@ runtime_e2e_skip_if_unavailable
 # tests/test-mcp-headers.sh.
 export CLAUDE_PLUGIN_ROOT="$PLUGIN_DIR"
 
-# Hermetic license-token isolation:
-# the helper auto-loads ~/.config/axonflow/license-token.json on every
-# invocation and stamps its bytes into the X-License-Token header. If a
-# previous Pro-tier session left a token on disk for tenant A and the
-# current run targets tenant B, the agent's PluginClaimMiddleware rejects
-# the request (cross-tenant token binding) — and the rejection bubbles up
-# as an MCP connection failure, NOT a tier downgrade.
+# Hermetic license-token isolation: Plugin Pro is retired and this plugin no
+# longer reads ~/.config/axonflow/license-token.json or sends X-License-Token.
+# The move-aside below stays so a run against an older plugin build (which
+# still sent the token) is hermetic too.
 #
 # Move any existing token aside for the duration of this run and restore
 # it on exit. (Single consolidated trap handles license-token + reg-body
@@ -248,14 +245,14 @@ record_tool_result() {
   }
 
   case "$expectation" in
-    list_pro_features_ok)
+    list_hosted_starter_features_ok)
       assert_success_true "$tool" "$body"
-      echo "$body" | grep -qF 'differentiators' || fail "$tool: result missing 'differentiators' field"
-      echo "$body" | grep -qF '9.99' || fail "$tool: result missing '9.99' price"
+      echo "$body" | grep -qF 'HostedStarter' || fail "$tool: result missing tier 'HostedStarter'"
+      echo "$body" | grep -qF 'Hosted Starter' || fail "$tool: result missing plan 'Hosted Starter'"
       ;;
     get_cost_estimate_envelope)
       echo "$body" | grep -qF 'feature_pro_only' || fail "$tool: result missing 'feature_pro_only' limit_type"
-      echo "$body" | grep -qF 'buy.stripe.com/bJe28qbztcdVchjdkw8k800' || fail "$tool: result missing locked V1 buy URL"
+      echo "$body" | grep -qF 'getaxonflow.com/pricing' || fail "$tool: result missing the pricing buy URL"
       ;;
     request_approval_ok)
       assert_success_true "$tool" "$body"
@@ -280,12 +277,12 @@ record_tool_result() {
   esac
 }
 
-record_tool_result "axonflow_list_pro_features" \
-  "Use the mcp__plugin_axonflow_axonflow__axonflow_list_pro_features MCP tool to fetch the V1 Plugin Pro feature list as data. Pass an empty arguments object {}. Print exactly SMOKE_RESULT followed by a JSON line summarising the response." \
-  "list_pro_features_ok"
+record_tool_result "axonflow_list_hosted_starter_features" \
+  "Use the mcp__plugin_axonflow_axonflow__axonflow_list_hosted_starter_features MCP tool to fetch the Hosted Starter feature list as data. Pass an empty arguments object {}. Print exactly SMOKE_RESULT followed by a JSON line summarising the response." \
+  "list_hosted_starter_features_ok"
 
-# axonflow_get_cost_estimate is a Pro-only MCP tool — per ADR-049 §5 the
-# agent advertises it ONLY to Pro-tier sessions, so a Free tenant's
+# axonflow_get_cost_estimate is a Hosted Starter-only MCP tool — per ADR-049 §5 the
+# agent advertises it ONLY to Hosted Starter sessions, so a Free tenant's
 # tools/list call doesn't include it at all. Assert that it is HIDDEN
 # from the Free-tier session's deferred-tools list (the V1 gating
 # contract), not that the agent invokes it. The envelope shape is
@@ -305,7 +302,7 @@ record_tool_hidden() {
     'select(.type=="system" and .subtype=="init") | .tools | map(select(. == $t)) | .[0] // empty' \
     "$out_file" 2>/dev/null | head -1)
   if [ -n "$found" ] && [ "$found" != "null" ]; then
-    fail "$tool: Pro-only tool was visible to Free tenant (found in init.tools — V1 tier gating broken on agent side)"
+    fail "$tool: paid-tier-only tool was visible to Free tenant (found in init.tools — V1 tier gating broken on agent side)"
     return
   fi
   echo "  $tool: hidden from Free-tier tools/list ✓ (matches ADR-049 §5 gating contract)"
@@ -335,7 +332,7 @@ record_tool_result "axonflow_get_tenant_id" \
 # ---------------------------------------------------------------------------
 {
   echo
-  echo "Claude V1 Plugin Pro MCP-tools-invocable runtime proof — $UTC_TS"
+  echo "Claude MCP-tools-invocable runtime proof — $UTC_TS"
   echo "AGENT_URL=$AGENT_URL"
   echo "TENANT=$TENANT"
   echo "Result: $($PASS && echo PASS || echo FAIL)"
@@ -343,7 +340,7 @@ record_tool_result "axonflow_get_tenant_id" \
 
 if $PASS; then
   echo
-  echo "PASS — claude CLI can invoke all 5 V1 Pro MCP tools end-to-end"
+  echo "PASS — claude CLI can invoke all 5 tenant/tier MCP tools end-to-end"
   exit 0
 else
   echo

@@ -15,9 +15,9 @@ Useful when the user asks:
 - "what happened in the last hour?"
 - "did anything need approval today?"
 
-Tier-throttled per the platform's Free/Pro window+limit:
+Tier-throttled per the platform's window+limit for each plan:
 - SaaS Free / self-hosted Community: last 24h, max 5 rows per page
-- SaaS Pro: last 30 days, max 100 rows per page
+- Hosted Starter: last 30 days, max 100 rows per page
 - Self-hosted Evaluation: last 14 days, max 100 rows per page
 - Self-hosted Enterprise: full retention, max 1000 rows per page
 
