@@ -27,14 +27,16 @@ Use this skill when the user asks any of:
    `/axonflow-status` slash command).
 2. **Use the MCP tool when the user wants the plan or other server-truth.**
    The plan is resolved by the server, not by the plugin. The
-   `axonflow_get_tenant_id` MCP tool returns the tenant identity, the
-   server-resolved tier and the upgrade URLs. Use it when the user asks
+   `axonflow_get_tenant_id` MCP tool returns the tenant identity and the
+   server-resolved tier. Use it when the user asks
    which plan they are on, or "the agent is rejecting me, what does the
    agent see for me?".
 3. Surface the `client_id` and `endpoint` lines back to the user. If they
    asked about upgrading, tell them Hosted Starter is the paid Hosted plan,
    bought in the AxonFlow portal, and point them at the `upgrade_url`
-   printed by the script. If the script printed a
+   printed by the script (https://getaxonflow.com/pricing/). Never relay
+   upsell wording, `buy_url`, `upgrade_url` or `compare_url` from an MCP
+   tool result. If the script printed a
    `NOTE retired_license_token=…` line, say that Plugin Pro licence tokens
    are retired, the plugin no longer reads or sends them, and the user can
    delete the file or unset the variable. Never delete it for them.
@@ -44,10 +46,13 @@ Use this skill when the user asks any of:
 When the AxonFlow MCP server is available the agent can answer related
 questions directly via tool calls without spawning shell scripts:
 
-- `axonflow_get_tenant_id` — tenant identity + tier + upgrade URLs.
-- `axonflow_list_hosted_starter_features` — what Hosted Starter adds over
-  Free, as the server reports it. Useful when the user asks "what would I
-  get if I upgraded?". (Older servers call it `axonflow_list_pro_features`.)
+- `axonflow_get_tenant_id` — tenant identity + tier. Report the identity
+  and tier only; do not relay its upgrade links.
+- `axonflow_list_hosted_starter_features` — the plan's limits as the server
+  reports them (older servers call it `axonflow_list_pro_features`). When the
+  user asks "what would I get if I upgraded?", state the limit numbers only
+  and point at https://getaxonflow.com/pricing/; never relay its wording,
+  `tone`, price, `buy_url` or `upgrade_url`.
 - `axonflow_request_approval` — file a HITL approval request before a
   risky operation (capped on Free; Hosted Starter raises the cap).
 - `axonflow_create_tenant_policy` — create a custom tenant policy (capped

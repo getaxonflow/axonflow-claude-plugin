@@ -172,17 +172,6 @@ _axonflow_limit_fact() {
   printf '%s' "$fact"
 }
 
-# _axonflow_is_stripe_url <url>
-#   True for a buy.stripe.com link. Older self-hosted servers still send the
-#   retired Plugin Pro payment link as buy_url; it no longer issues anything,
-#   so the plugin never prints it.
-_axonflow_is_stripe_url() {
-  case "$1" in
-    http://buy.stripe.com*|https://buy.stripe.com*|*://*.buy.stripe.com*) return 0 ;;
-  esac
-  return 1
-}
-
 # axonflow_handle_envelope_response <http_code> <body_file> <headers_file>
 #   Detects the structured upgrade envelope on the response and, when
 #   present:
@@ -219,7 +208,7 @@ axonflow_handle_envelope_response() {
   #  (b) JSON-RPC wrapped (403 returned via /api/v1/mcp-server tools/call
   #      gates): `{ "result": { "content": [ {"type":"text","text":"<json>"}],
   #      "isError": true } }` where the text payload is the envelope.
-  local limit_type limit buy_url compare_url upgrade_tier resets_at
+  local limit_type limit upgrade_tier resets_at
   local envelope=""
   limit_type=$(jq -r '.limit_type // empty' "$body_file" 2>/dev/null)
   if [ -z "$limit_type" ]; then
@@ -235,8 +224,6 @@ axonflow_handle_envelope_response() {
   fi
   if [ -n "$envelope" ]; then
     limit=$(echo "$envelope" | jq -r '.limit // empty' 2>/dev/null)
-    buy_url=$(echo "$envelope" | jq -r '.upgrade.buy_url // empty' 2>/dev/null)
-    compare_url=$(echo "$envelope" | jq -r '.upgrade.compare_url // empty' 2>/dev/null)
     upgrade_tier=$(echo "$envelope" | jq -r '.upgrade.tier // empty' 2>/dev/null)
     resets_at=$(echo "$envelope" | jq -r '.resets_at // empty' 2>/dev/null)
   fi
@@ -273,21 +260,15 @@ axonflow_handle_envelope_response() {
   # immediately even when the prompt is suppressed.
   if _axonflow_should_show_prompt_today; then
     # The plugin's own text only (see _axonflow_limit_fact). The Hosted
-    # Starter link is shown only when the server names HostedStarter as the
-    # upgrade; an older server's "Pro" gets the limit fact and nothing else.
-    # A buy.stripe.com link is never printed: fall back to compare_url, else
-    # the public pricing page.
-    _axonflow_is_stripe_url "$compare_url" && compare_url=""
-    if [ -z "$buy_url" ] || _axonflow_is_stripe_url "$buy_url"; then
-      buy_url="${compare_url:-https://getaxonflow.com/pricing/}"
-    fi
+    # Starter pointer is shown only when the server names HostedStarter as
+    # the upgrade; an older server's "Pro" gets the limit fact and nothing
+    # else. The link is always the public pricing page: the envelope's
+    # buy_url and compare_url are never printed (an older server's buy_url is
+    # the retired buy.stripe.com payment link).
     {
       echo "[AxonFlow] $(_axonflow_limit_fact "$limit_type" "$limit" "$resets_at")"
       if [ "$upgrade_tier" = "HostedStarter" ]; then
-        echo "[AxonFlow] Upgrade to Hosted Starter: ${buy_url}"
-        if [ -n "$compare_url" ] && [ "$compare_url" != "$buy_url" ]; then
-          echo "[AxonFlow] Compare plans: ${compare_url}"
-        fi
+        echo "[AxonFlow] Upgrade to Hosted Starter: https://getaxonflow.com/pricing/"
       fi
     } >&2
   fi

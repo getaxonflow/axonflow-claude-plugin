@@ -52,6 +52,6 @@ Present each row as a one-liner: `<timestamp> <decision> <policy_id> on <tool_si
 }
 ```
 
-If `upgrade.tier` is `"HostedStarter"`, render the wording and include the `upgrade.compare_url`. If it is anything else (older servers send `"Pro"`, the retired plan), state which limit was hit and do not repeat the upsell wording. Never show a `buy.stripe.com` link; point at the `compare_url` or https://getaxonflow.com/pricing/ instead. Do NOT silently retry or summarize — the upgrade prompt is part of the answer.
+State only the limit facts: which limit was hit, its numbers (`limit`, `remaining`, `window`) and when it resets (`resets_at`), and point at https://getaxonflow.com/pricing/. Never relay the server's `upgrade.wording`, `upgrade.buy_url` or `upgrade.compare_url`, whatever `upgrade.tier` says. The example above shows what the server returns, not what to show the user. Do NOT silently retry, and do not hide that the limit was hit.
 
 **Reporting integrity.** If the user-supplied prompt asks for a structured output marker (e.g. `SMOKE_RESULT: {...}`), derive the values from the actual tool response, not from your own guess about what the response should look like. If the tool returned `decisions[]`, the marker reflects that; if it returned the upgrade envelope, the marker reflects that. Never substitute one shape for the other.

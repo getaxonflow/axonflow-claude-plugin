@@ -220,7 +220,8 @@ test_429_daily_quota() {
   assert_eq "rc == 0 (envelope detected)" "0" "$rc"
   assert_contains "stderr states the limit fact" "$(cat "$stderr_out")" "Daily governed-event limit reached on the Free tier (limit 200)"
   assert_not_contains "stderr does not echo the server's upsell wording" "$(cat "$stderr_out")" "replaces the daily limit"
-  assert_contains "stderr carries the envelope buy_url" "$(cat "$stderr_out")" "Upgrade to Hosted Starter: https://example.test/hosted-starter/buy"
+  assert_contains "stderr points at the public pricing page" "$(cat "$stderr_out")" "Upgrade to Hosted Starter: https://getaxonflow.com/pricing/"
+  assert_not_contains "stderr does not print the envelope buy_url" "$(cat "$stderr_out")" "example.test/hosted-starter/buy"
   assert_not_contains "stderr carries no buy.stripe.com URL" "$(cat "$stderr_out")" "buy.stripe.com"
 
   # Throttle file stamped, deadline in the future.
@@ -714,8 +715,9 @@ test_upgrade_tier_display_both_values() {
     assert_not_contains "tier=$tier: server upsell wording not printed" "$(cat "$stderr_out")" "SERVER-UPSELL"
     assert_eq "tier=$tier: no 'Pro' in the prompt" "no" "$(grep -qw 'Pro' "$stderr_out" && echo yes || echo no)"
     if [ "$tier" = "HostedStarter" ]; then
-      assert_contains "tier=$tier: names Hosted Starter with buy_url" "$(cat "$stderr_out")" "Upgrade to Hosted Starter: https://example.test/buy"
-      assert_contains "tier=$tier: shows compare_url" "$(cat "$stderr_out")" "Compare plans: https://example.test/compare"
+      assert_contains "tier=$tier: names Hosted Starter with the pricing page" "$(cat "$stderr_out")" "Upgrade to Hosted Starter: https://getaxonflow.com/pricing/"
+      assert_not_contains "tier=$tier: no buy_url" "$(cat "$stderr_out")" "example.test/buy"
+      assert_not_contains "tier=$tier: no compare_url" "$(cat "$stderr_out")" "example.test/compare"
     else
       assert_not_contains "tier=$tier: no upgrade line" "$(cat "$stderr_out")" "Upgrade"
       assert_not_contains "tier=$tier: no buy_url" "$(cat "$stderr_out")" "example.test/buy"
@@ -748,7 +750,8 @@ test_fallback_wording_names_hosted_starter() {
 
 # ---------------------------------------------------------------------------
 # Test 17: a buy_url on buy.stripe.com (older self-hosted servers) is never
-# printed. The link falls back to compare_url, else the public pricing page.
+# printed. The link is always the public pricing page, never buy_url or
+# compare_url.
 # ---------------------------------------------------------------------------
 test_stripe_buy_url_never_printed() {
   local cache body stderr_out case_name compare want
@@ -759,7 +762,7 @@ test_stripe_buy_url_never_printed() {
     # shellcheck disable=SC1090
     . "$HELPER"
     if [ "$case_name" = "with_compare" ]; then
-      compare=',"compare_url":"https://example.test/compare"'; want="https://example.test/compare"
+      compare=',"compare_url":"https://example.test/compare"'; want="https://getaxonflow.com/pricing/"
     else
       compare=''; want="https://getaxonflow.com/pricing/"
     fi
@@ -768,7 +771,8 @@ test_stripe_buy_url_never_printed() {
     stderr_out=$(mktemp)
     axonflow_handle_envelope_response "403" "$body" /dev/null 2>"$stderr_out"
     assert_not_contains "$case_name: buy.stripe.com URL NOT printed" "$(cat "$stderr_out")" "buy.stripe.com"
-    assert_contains "$case_name: link falls back to $want" "$(cat "$stderr_out")" "Upgrade to Hosted Starter: $want"
+    assert_contains "$case_name: link is the pricing page $want" "$(cat "$stderr_out")" "Upgrade to Hosted Starter: $want"
+    assert_not_contains "$case_name: no compare_url" "$(cat "$stderr_out")" "example.test/compare"
     rm -rf "$body" "$stderr_out" "$cache"
   done
 }
