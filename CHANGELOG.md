@@ -1,6 +1,6 @@
 # Changelog
 
-## [1.15.0] - Unreleased
+## [1.15.0] - 2026-12-01
 
 Plugin Pro is retired on the AxonFlow platform. Hosted Starter, a monthly subscription bought in the AxonFlow portal on Community SaaS, is now the only paid Hosted plan. Servers that have retired Plugin Pro serve a request carrying `X-License-Token` exactly as one without it, so the token grants nothing; this release stops sending it.
 
