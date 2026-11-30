@@ -8,6 +8,20 @@ trap 'rm -rf "$tmp"' EXIT
 mkdir -p "$tmp/bin" "$tmp/config" "$tmp/cache"
 printf '#!/bin/sh\nexit 7\n' > "$tmp/bin/curl"
 chmod +x "$tmp/bin/curl"
+# Offline by construction. Every probe below names a real Hosted host
+# (try.getaxonflow.com, try-staging.getaxonflow.com), so the hook's curl must
+# never reach the network: the PATH shim above answers every call with a
+# transport failure, the proxy variables below send any curl that escapes the
+# shim to a closed local port, and the run refuses to start unless the shim
+# is the curl the hook will resolve.
+offline_env=(https_proxy=http://127.0.0.1:9 HTTPS_PROXY=http://127.0.0.1:9
+  http_proxy=http://127.0.0.1:9 HTTP_PROXY=http://127.0.0.1:9
+  ALL_PROXY=http://127.0.0.1:9 all_proxy=http://127.0.0.1:9 NO_PROXY= no_proxy=
+  AXONFLOW_TELEMETRY=off DO_NOT_TRACK=1 AXONFLOW_PLUGIN_VERSION_CHECK=off)
+if [ "$(PATH="$tmp/bin:$PATH" command -v curl)" != "$tmp/bin/curl" ]; then
+  echo "FAIL: the curl shim does not resolve first; refusing to probe real Hosted hosts" >&2
+  exit 1
+fi
 printf '%s\n' '{"tenant_id":"cs_12345678-1234-1234-1234-123456789abc","secret":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","expires_at":"2099-01-01T00:00:00Z","endpoint":"https://try.getaxonflow.com"}' > "$tmp/config/hosted-claude-code.json"
 chmod 700 "$tmp/config"
 chmod 600 "$tmp/config/hosted-claude-code.json"
@@ -16,6 +30,7 @@ probe() {
   local endpoint=$1 expected_decision=$2 expected_mode=$3 decision
   printf '%s\n' '{"tool_name":"Bash","tool_input":{"command":"echo synthetic"}}' |
     env -u AXONFLOW_AUTH -u AXONFLOW_USER_TOKEN -u AXONFLOW_MCP_AUTHORIZATION \
+      "${offline_env[@]}" \
       AXONFLOW_ENDPOINT="$endpoint" AXONFLOW_CONFIG_DIR="$tmp/config" \
       XDG_CACHE_HOME="$tmp/cache" AXONFLOW_TELEMETRY=off \
       AXONFLOW_PLUGIN_VERSION_CHECK=off PATH="$tmp/bin:$PATH" \

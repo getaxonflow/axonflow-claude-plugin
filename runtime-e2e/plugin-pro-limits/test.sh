@@ -1,22 +1,22 @@
 #!/usr/bin/env bash
-# Plugin Pro v1 — free-tier active-custom-policy cap (MCP tool path).
+# Free-tier active-custom-policy cap (MCP tool path).
 #
 # The `v1_pro_graduated_freemium` capability gates the
 # `axonflow_create_tenant_policy` MCP tool at FreeLimits.MaxActiveCustomPolicies=2
-# active policies; ProLimits.MaxActiveCustomPolicies=-1 (unlimited).
+# active policies on the Free tier; the paid plan raises the cap.
 # Plugins call this tool via /api/v1/mcp-server; the direct
 # /api/v1/dynamic-policies REST endpoint does NOT enforce this cap
 # (it's a plugin-runtime gate by design).
 #
-# This test does NOT yet exercise the Pro-token unlock path — needs a
-# real plugin_user_licenses DB row, normally seeded by the Stripe
-# webhook flow. See plugin-pro-limits-with-token (follow-on).
+# Plugin Pro and its licence-token unlock path are retired; the paid Hosted
+# plan is Hosted Starter, bought in the AxonFlow portal. This suite covers the
+# Free-tier cap only.
 
 set -uo pipefail
 
 ENDPOINT="${AXONFLOW_ENDPOINT:-http://localhost:8080}"
 
-echo "=== Plugin Pro v1 — free-tier MaxActiveCustomPolicies=2 cap (MCP tool) ==="
+echo "=== Free-tier MaxActiveCustomPolicies=2 cap (MCP tool) ==="
 echo "Endpoint: $ENDPOINT"
 
 if ! curl -sSf -o /dev/null --max-time 5 "$ENDPOINT/health"; then
@@ -72,7 +72,7 @@ call_create() {
         \"name\":\"axonflow_create_tenant_policy\",
         \"arguments\":{
           \"name\":\"plugin-pro-cap-mcp-$idx\",
-          \"description\":\"Pro cap MCP test $idx\",
+          \"description\":\"Free cap MCP test $idx\",
           \"connector_type\":\"claude_code.Bash\",
           \"pattern\":\"rm -rf /test-marker-$idx\",
           \"action\":\"block\"
@@ -103,7 +103,7 @@ if ! result_is_error_for "$B3"; then
   exit 1
 fi
 ERR_TEXT=$(echo "$B3" | jq -r '.result.content[]? | select(.type=="text") | .text // empty' 2>/dev/null)
-if echo "$ERR_TEXT" | grep -qiE 'upgrade|Pro|limit|cap|policy.*2'; then
+if echo "$ERR_TEXT" | grep -qiE 'upgrade|Hosted Starter|limit|cap|policy.*2'; then
   echo "PASS: 3rd policy rejected with upgrade-aware error: $ERR_TEXT"
 else
   echo "FAIL: 3rd policy rejected but error message lacks upgrade context (need cap-specific wording for the user-facing envelope)"
@@ -112,8 +112,8 @@ else
 fi
 
 echo
-echo "=== Plugin Pro v1 free-tier MCP-tool cap test: PASS ==="
+echo "=== Free-tier MCP-tool cap test: PASS ==="
 echo "Behavior validated:"
 echo "  - 2 custom policies pass via axonflow_create_tenant_policy"
 echo "  - 3rd is rejected with isError=true"
-echo "  - Error message points at the Pro upgrade path"
+echo "  - Error message names the limit (upgrade context)"

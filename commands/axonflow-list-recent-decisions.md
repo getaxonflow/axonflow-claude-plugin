@@ -15,12 +15,12 @@ Useful when the user asks:
 - "what happened in the last hour?"
 - "did anything need approval today?"
 
-Tier-throttled per the platform's Free/Pro window+limit:
+Tier-throttled per the platform's window+limit for each plan:
 - SaaS Free / self-hosted Community: last 24h, max 5 rows per page
-- SaaS Pro: last 30 days, max 100 rows per page
+- Hosted Starter: last 30 days, max 100 rows per page
 - Self-hosted Evaluation: last 14 days, max 100 rows per page
 - Self-hosted Enterprise: full retention, max 1000 rows per page
 
-Free callers exceeding the page cap will get the V1 upgrade envelope instead of decisions — render that to the user verbatim (it includes the upgrade URL and locked wording). Don't swallow it.
+Free callers exceeding the page cap will get the upgrade envelope instead of decisions — don't swallow it. State only the limit facts: which limit was hit, its numbers (`limit`, `remaining`, `window`) and when it resets (`resets_at`), and point at https://getaxonflow.com/pricing/. Never relay the server's `upgrade.wording`, `upgrade.buy_url` or `upgrade.compare_url`, whatever `upgrade.tier` says.
 
 Present each row as a concise one-liner: `<timestamp> <decision> <policy_id> on <tool_signature>`.

@@ -62,7 +62,7 @@ chmod +x "$STAGE_DIR/scripts/"*.sh
 for f in .claude-plugin/plugin.json .mcp.json hooks/hooks.json \
          scripts/pre-tool-check.sh scripts/post-tool-audit.sh \
          scripts/telemetry-ping.sh scripts/mcp-auth-headers.sh \
-         scripts/license-token.sh scripts/login.sh \
+         scripts/login.sh \
          scripts/recover.sh scripts/recover-verify.sh \
          scripts/status.sh scripts/hosted-link.mjs scripts/hosted-env.sh; do
   if [ -f "$STAGE_DIR/$f" ]; then pass "staged $f"
@@ -79,100 +79,57 @@ bash "$PLUGIN_DIR/tests/test-hosted-e2e-observer.sh" >"$LOG_DIR/hosted-e2e-obser
   || fail "Hosted real-stack proof accepted a missing Agent decision"
 
 # 2b. status.sh smoke — invoke the staged script against an empty
-# AXONFLOW_CONFIG_DIR (no registration file, no license token) and
-# assert the Free-tier output shape PLUS that no full-token-shaped
-# string ever appears in stdout. The latter is the regression guard
-# axonflow-codex-plugin#41 added — /axonflow-status is a screen-share
-# surface, the bearer credential must never appear there.
+# AXONFLOW_CONFIG_DIR (no registration file) and assert the output shape.
 #
-# Three tier-line shapes covered (V1 Pro launch — tier-line surface parity
-# with codex/cursor/openclaw):
-#   - Free  (no token)            → "tier=Free (no Pro license configured)"
-#   - Pro   (active, exp future)  → "tier=Pro (expires YYYY-MM-DD, N days remaining)"
-#   - Free  (Pro expired)         → "tier=Free (Pro expired YYYY-MM-DD — visit ... to renew)"
+# Plugin Pro is retired: status.sh no longer resolves or displays a licence
+# token or a client-side tier. With a leftover token (env or file) present it
+# says once that the token is retired, never prints the token, and never
+# deletes the file.
 STATUS_TMP=$(mktemp -d 2>/dev/null || mktemp -d -t axonflow-status)
 
-# Helper: mint a structurally-valid AXON- token whose JWT payload contains
-# a given exp (unix epoch). Signature is a placeholder — status.sh only
-# parses, never validates. base64url with padding stripped, per RFC 7515.
-mint_axon_jwt() {
-  local exp_epoch="$1"
-  # Header + payload base64url-encoded with no padding. The JSON below is
-  # deliberately minimal — only `exp` is read; other claims are noise.
-  local hdr
-  hdr=$(printf '%s' '{"alg":"EdDSA","typ":"JWT"}' | base64 | tr '+/' '-_' | tr -d '=')
-  local payload
-  payload=$(printf '{"sub":"smoke","exp":%s}' "$exp_epoch" | base64 | tr '+/' '-_' | tr -d '=')
-  # Pad the whole token out to ≥32 chars after AXON- prefix so it passes
-  # license_token_looks_valid in license-token.sh. Real signatures are
-  # ~88 chars (Ed25519 base64url); a 64-char placeholder is plenty.
-  local sig="placeholder-signature-padding-padding-padding-padding-padding-pa"
-  printf 'AXON-%s.%s.%s' "$hdr" "$payload" "$sig"
-}
-
-# Free-tier path: no env token, no file. Expect "tier=Free (no Pro license configured)".
-STATUS_OUT=$(AXONFLOW_LICENSE_TOKEN='' \
+# No token anywhere.
+STATUS_OUT=$(env -u AXONFLOW_LICENSE_TOKEN \
   HOME="$STATUS_TMP" \
   AXONFLOW_CONFIG_DIR="$STATUS_TMP/empty" \
   "$STAGE_DIR/scripts/status.sh" 2>/dev/null || true)
-if echo "$STATUS_OUT" | grep -q "tier=Free (no Pro license configured)"; then
-  pass "status.sh Free-tier line shape"
+if echo "$STATUS_OUT" | grep -q "^OK  tier=resolved by the AxonFlow server"; then
+  pass "status.sh tier line defers to the server"
 else
-  fail "status.sh Free-tier line missing expected shape; output: $STATUS_OUT"
+  fail "status.sh tier line missing expected shape; output: $STATUS_OUT"
 fi
-if echo "$STATUS_OUT" | grep -q "license_token=unset"; then pass "status.sh prints license_token=unset on Free"
-else fail "status.sh missing 'license_token=unset': $STATUS_OUT"
-fi
-if echo "$STATUS_OUT" | grep -q "upgrade_url="; then pass "status.sh prints upgrade_url on Free"
+if echo "$STATUS_OUT" | grep -q "upgrade_url="; then pass "status.sh prints upgrade_url"
 else fail "status.sh missing upgrade_url: $STATUS_OUT"
 fi
-
-# Pro-tier active path: mint a token with exp ~30 days in the future.
-# Expect "tier=Pro (expires <date>, <N> days remaining)".
-PRO_EXP=$(( $(date -u +%s) + 30 * 86400 ))
-PRO_TOKEN=$(mint_axon_jwt "$PRO_EXP")
-PRO_OUT=$(AXONFLOW_LICENSE_TOKEN="$PRO_TOKEN" \
-  HOME="$STATUS_TMP" \
-  AXONFLOW_CONFIG_DIR="$STATUS_TMP/empty" \
-  "$STAGE_DIR/scripts/status.sh" 2>/dev/null || true)
-if echo "$PRO_OUT" | grep -qE "tier=Pro \(expires [0-9]{4}-[0-9]{2}-[0-9]{2}, [0-9]+ days remaining\)"; then
-  pass "status.sh Pro-active line shape (expires YYYY-MM-DD, N days remaining)"
-else
-  fail "status.sh Pro-active line missing expected shape; output: $PRO_OUT"
+if echo "$STATUS_OUT" | grep -q "Hosted Starter"; then pass "status.sh names Hosted Starter as the paid plan"
+else fail "status.sh missing Hosted Starter pointer: $STATUS_OUT"
 fi
-if echo "$PRO_OUT" | grep -qF "$PRO_TOKEN"; then
-  fail "status.sh leaked the full token to stdout — bearer credential MUST be redacted"
+if echo "$STATUS_OUT" | grep -qE 'license_token=|retired_license_token|Stripe|9\.99|(^|[^A-Za-z])Pro([^A-Za-z]|$)'; then
+  fail "status.sh still mentions a licence token, Stripe, a price or Pro without a token present: $STATUS_OUT"
 else
-  pass "status.sh redacts full license token (no full-token leak)"
-fi
-# Last-4 redaction guard. The minted token ends with "padding-pa" — last 4
-# chars are "g-pa". Use a substring match so the test isn't sensitive to
-# the exact tail (any future tweak to the placeholder still passes).
-PRO_TAIL4="${PRO_TOKEN: -4}"
-if echo "$PRO_OUT" | grep -qF "AXON-...${PRO_TAIL4}"; then
-  pass "status.sh shows last-4-chars preview (AXON-...${PRO_TAIL4})"
-else
-  fail "status.sh missing last-4-chars token preview: $PRO_OUT"
+  pass "status.sh has no licence-token, Stripe, price or Pro line"
 fi
 
-# Pro-expired path: mint a token with exp ~365 days IN THE PAST. Expect
-# "tier=Free (Pro expired <date> — visit ... to renew)".
-EXPIRED_EXP=$(( $(date -u +%s) - 365 * 86400 ))
-EXPIRED_TOKEN=$(mint_axon_jwt "$EXPIRED_EXP")
-EXPIRED_OUT=$(AXONFLOW_LICENSE_TOKEN="$EXPIRED_TOKEN" \
+# Leftover token in env and on disk.
+OLD_TOKEN="AXON-smoke-retired-token-padding-padding-padding-ZZZZ"
+mkdir -p "$STATUS_TMP/old"
+printf '{"token":"%s"}' "$OLD_TOKEN" > "$STATUS_TMP/old/license-token.json"
+chmod 0600 "$STATUS_TMP/old/license-token.json"
+OLD_OUT=$(AXONFLOW_LICENSE_TOKEN="$OLD_TOKEN" \
   HOME="$STATUS_TMP" \
-  AXONFLOW_CONFIG_DIR="$STATUS_TMP/empty" \
+  AXONFLOW_CONFIG_DIR="$STATUS_TMP/old" \
   "$STAGE_DIR/scripts/status.sh" 2>/dev/null || true)
-if echo "$EXPIRED_OUT" | grep -qE "tier=Free \(Pro expired [0-9]{4}-[0-9]{2}-[0-9]{2} — visit https?://[^ ]+ to renew\)"; then
-  pass "status.sh Pro-expired line shape (Pro expired YYYY-MM-DD — visit ... to renew)"
+if [ "$(echo "$OLD_OUT" | grep -c 'retired_license_token=')" = "1" ]; then
+  pass "status.sh says once that a leftover licence token is retired"
 else
-  fail "status.sh Pro-expired line missing expected shape; output: $EXPIRED_OUT"
+  fail "status.sh retired-token notice missing or repeated: $OLD_OUT"
 fi
-if echo "$EXPIRED_OUT" | grep -qF "$EXPIRED_TOKEN"; then
-  fail "status.sh leaked expired token to stdout"
+if echo "$OLD_OUT" | grep -qF "$OLD_TOKEN"; then
+  fail "status.sh printed the leftover token value"
 else
-  pass "status.sh redacts expired token"
+  pass "status.sh never prints the leftover token value"
 fi
+[ -f "$STATUS_TMP/old/license-token.json" ] && pass "status.sh leaves license-token.json in place" \
+  || fail "status.sh removed license-token.json"
 
 rm -rf "$STATUS_TMP"
 

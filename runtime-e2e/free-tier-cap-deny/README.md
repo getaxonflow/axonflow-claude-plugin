@@ -3,7 +3,7 @@
 **Asserts**, by firing the plugin's real hook scripts (`scripts/pre-tool-check.sh` and `scripts/post-tool-audit.sh`) with Claude Code's hook JSON on stdin against a real local AxonFlow stack in Community SaaS mode, with no mocks, stubs or recorded responses:
 
 1. **Under the Free per-minute limit the hooks govern as usual.** A freshly registered Free tenant's first tool calls are allowed by a real `check_policy` decision.
-2. **Over the limit, the pre hook blocks the tool call and names the limit** (a `hookSpecificOutput` object with `permissionDecision: "deny"` on stdout, exit 0). The upgrade prompt still prints on stderr (`[AxonFlow] Upgrade: ...`), and the back-off is stamped: `throttle-until` holds a future deadline and the limit's type, not the 401 credential pause.
+2. **Over the limit, the pre hook blocks the tool call and names the limit** (a `hookSpecificOutput` object with `permissionDecision: "deny"` on stdout, exit 0). The upgrade prompt still prints on stderr (`[AxonFlow] Upgrade to Hosted Starter: ...`), and the back-off is stamped: `throttle-until` holds a future deadline and the limit's type, not the 401 credential pause.
 3. **The post hook's own check over the limit raises a governance alert** that tells the agent not to use output it could not check, instead of passing the output.
 4. **While the back-off holds, the pre hook keeps blocking and the post hook keeps alerting.**
 

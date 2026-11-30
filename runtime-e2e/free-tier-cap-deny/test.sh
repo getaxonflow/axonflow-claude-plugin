@@ -24,7 +24,7 @@ EVIDENCE="${AXONFLOW_E2E_EVIDENCE_DIR:-$(mktemp -d -t free-tier-cap-deny.XXXXXX)
 # upgrade prompt's own line, which the block reason never contains.
 LIMIT_REASON="reached its Free-tier limit"
 POST_ALERT="could not check this tool output"
-PROMPT_LINE="[AxonFlow] Upgrade: "
+PROMPT_LINE="[AxonFlow] Upgrade to Hosted Starter: "
 
 PASS=0
 FAIL=0

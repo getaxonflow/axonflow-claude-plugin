@@ -1,11 +1,13 @@
 #!/usr/bin/env bash
-# V1 Plugin Pro upgrade-prompt envelope handling (umbrella getaxonflow/axonflow-enterprise#1958).
+# Upgrade-prompt envelope handling (umbrella getaxonflow/axonflow-enterprise#1958).
 #
 # Sourceable helpers used by the plugin's hook scripts to:
-#   1. Detect the V1 Plugin Pro structured envelope on 429 / 403 responses
+#   1. Detect the structured upgrade envelope on 429 / 403 responses
 #      from the AxonFlow agent.
-#   2. Surface the envelope's upgrade.wording to the operator on stderr,
-#      with a once-per-day stamp so the message doesn't spam every hook.
+#   2. Tell the operator on stderr which limit was hit, in the plugin's own
+#      words (never the server's upsell wording), plus the Hosted Starter
+#      link when the envelope names HostedStarter, with a once-per-day stamp
+#      so the message doesn't spam every hook.
 #   3. Honor the Retry-After header by stamping a throttle-until file —
 #      subsequent invocations short-circuit the network call locally
 #      until the deadline passes (matches the deadline carried in the
@@ -143,10 +145,39 @@ _axonflow_iso8601_to_epoch() {
   return 1
 }
 
+# _axonflow_limit_fact <limit_type> <limit> <resets_at>
+#   The plugin's OWN one-line statement of which limit was hit. The server's
+#   upgrade.wording is never printed: an older server's copy sells the retired
+#   Plugin Pro ("Pro raises this to ..."), and upsell copy is not the plugin's
+#   to relay. Only envelope FACTS are used: the limit type, the numeric limit
+#   and the reset time, each validated before it is printed.
+_axonflow_limit_fact() {
+  local limit_type="$1" limit="$2" resets_at="$3" fact
+  case "$limit_type" in
+    daily_quota)            fact="Daily governed-event limit reached on the Free tier" ;;
+    per_minute)             fact="Per-minute request limit reached" ;;
+    active_policies)        fact="Active custom policy limit reached on the Free tier" ;;
+    hitl_approvals_window)  fact="HITL approval limit reached for the last 7 days" ;;
+    feature_pro_only)       fact="This feature is not included in the Free tier" ;;
+    decision_list_size)     fact="Recent-decision list limit reached on the Free tier" ;;
+    *)                      fact="AxonFlow usage limit reached ($(printf '%s' "$limit_type" | tr -cd 'a-z_' | cut -c1-40))" ;;
+  esac
+  if [[ "$limit" =~ ^[0-9]{1,9}$ ]]; then
+    fact="${fact} (limit ${limit})"
+  fi
+  fact="${fact}."
+  if [[ "$resets_at" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.]+(Z|[+-][0-9:]+)$ ]]; then
+    fact="${fact} Resets at ${resets_at}."
+  fi
+  printf '%s' "$fact"
+}
+
 # axonflow_handle_envelope_response <http_code> <body_file> <headers_file>
-#   Detects the V1 Plugin Pro structured envelope on the response and, when
+#   Detects the structured upgrade envelope on the response and, when
 #   present:
-#     - Emits upgrade.wording + buy URL to stderr (gated by once-per-day stamp)
+#     - Emits the plugin's own limit statement (plus the Hosted Starter link
+#       when the envelope names HostedStarter) to stderr, gated by a
+#       once-per-day stamp. The server's upgrade.wording is never printed.
 #     - Stamps the throttle-until file so subsequent hooks answer locally
 #       until the deadline passes (blocking while a hosted Free-tier limit
 #       holds; ruled 2026-09-14)
@@ -177,7 +208,8 @@ axonflow_handle_envelope_response() {
   #  (b) JSON-RPC wrapped (403 returned via /api/v1/mcp-server tools/call
   #      gates): `{ "result": { "content": [ {"type":"text","text":"<json>"}],
   #      "isError": true } }` where the text payload is the envelope.
-  local limit_type wording buy_url resets_at
+  local limit_type limit upgrade_tier resets_at
+  local envelope=""
   limit_type=$(jq -r '.limit_type // empty' "$body_file" 2>/dev/null)
   if [ -z "$limit_type" ]; then
     # Try the JSON-RPC wrapped shape.
@@ -185,14 +217,15 @@ axonflow_handle_envelope_response() {
     wrapped=$(jq -r '.result.content[0].text // empty' "$body_file" 2>/dev/null)
     if [ -n "$wrapped" ]; then
       limit_type=$(echo "$wrapped" | jq -r '.limit_type // empty' 2>/dev/null)
-      wording=$(echo "$wrapped" | jq -r '.upgrade.wording // .error // empty' 2>/dev/null)
-      buy_url=$(echo "$wrapped" | jq -r '.upgrade.buy_url // empty' 2>/dev/null)
-      resets_at=$(echo "$wrapped" | jq -r '.resets_at // empty' 2>/dev/null)
+      envelope="$wrapped"
     fi
   else
-    wording=$(jq -r '.upgrade.wording // .error // empty' "$body_file" 2>/dev/null)
-    buy_url=$(jq -r '.upgrade.buy_url // empty' "$body_file" 2>/dev/null)
-    resets_at=$(jq -r '.resets_at // empty' "$body_file" 2>/dev/null)
+    envelope=$(cat "$body_file" 2>/dev/null)
+  fi
+  if [ -n "$envelope" ]; then
+    limit=$(echo "$envelope" | jq -r '.limit // empty' 2>/dev/null)
+    upgrade_tier=$(echo "$envelope" | jq -r '.upgrade.tier // empty' 2>/dev/null)
+    resets_at=$(echo "$envelope" | jq -r '.resets_at // empty' 2>/dev/null)
   fi
 
   if [ -z "$limit_type" ]; then
@@ -201,7 +234,8 @@ axonflow_handle_envelope_response() {
 
   # Stamp the throttle-until deadline. Prefer the envelope's resets_at (when
   # present); fall back to the Retry-After header. For object-count limits
-  # (active_policies) and binary feature gates (feature_pro_only) neither
+  # (active_policies) and binary feature gates (limit_type feature_pro_only,
+  # still the wire name for a Hosted Starter feature) neither
   # is set — use a short cooldown so we don't hammer the agent on retries.
   _axonflow_ensure_cache_dir
   local deadline_epoch=""
@@ -225,15 +259,17 @@ axonflow_handle_envelope_response() {
   # hook fire. The throttle-until file ensures we still back off the network
   # immediately even when the prompt is suppressed.
   if _axonflow_should_show_prompt_today; then
-    if [ -z "$wording" ]; then
-      wording="Free tier limit reached on AxonFlow. Pro removes this cap."
-    fi
-    if [ -z "$buy_url" ]; then
-      buy_url="https://getaxonflow.com/pricing/"
-    fi
+    # The plugin's own text only (see _axonflow_limit_fact). The Hosted
+    # Starter pointer is shown only when the server names HostedStarter as
+    # the upgrade; an older server's "Pro" gets the limit fact and nothing
+    # else. The link is always the public pricing page: the envelope's
+    # buy_url and compare_url are never printed (an older server's buy_url is
+    # the retired buy.stripe.com payment link).
     {
-      echo "[AxonFlow] ${wording}"
-      echo "[AxonFlow] Upgrade: ${buy_url}"
+      echo "[AxonFlow] $(_axonflow_limit_fact "$limit_type" "$limit" "$resets_at")"
+      if [ "$upgrade_tier" = "HostedStarter" ]; then
+        echo "[AxonFlow] Upgrade to Hosted Starter: https://getaxonflow.com/pricing/"
+      fi
     } >&2
   fi
   return 0
@@ -300,8 +336,8 @@ axonflow_throttle_limit_type() {
 # Over a hosted Free-tier limit a governed tool call is DENIED with the limit
 # named and the upgrade prompt shown, not run ungoverned (ruled 2026-09-14;
 # reversible by making the callers exit 0 again).
-AXONFLOW_LIMIT_DENY_REASON="AxonFlow governance blocked: this AxonFlow tenant has reached its Free-tier limit, so tool calls are blocked until the limit resets. Pro removes this cap: https://getaxonflow.com/pricing/"
-AXONFLOW_LIMIT_POST_ALERT="GOVERNANCE ALERT: AxonFlow could not check this tool output (this AxonFlow tenant has reached its Free-tier limit). Do not use or reference the output in your response until it can be checked. Pro removes this cap: https://getaxonflow.com/pricing/"
+AXONFLOW_LIMIT_DENY_REASON="AxonFlow governance blocked: this AxonFlow tenant has reached its Free-tier limit, so tool calls are blocked until the limit resets. Hosted Starter raises the limits: https://getaxonflow.com/pricing/"
+AXONFLOW_LIMIT_POST_ALERT="GOVERNANCE ALERT: AxonFlow could not check this tool output (this AxonFlow tenant has reached its Free-tier limit). Do not use or reference the output in your response until it can be checked. Hosted Starter raises the limits: https://getaxonflow.com/pricing/"
 
 # axonflow_handle_envelope_text gives an envelope that arrived as a tool
 # RESULT's text (HTTP 200) the same handling as a 429/403 body: the throttle

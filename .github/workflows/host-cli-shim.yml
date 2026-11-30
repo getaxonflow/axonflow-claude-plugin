@@ -7,17 +7,17 @@ name: Host-CLI Shim
 # same way the host CLI does, and drives the discovered hooks through
 # their JSON-on-stdin contract in the order the host runs them
 # (PreToolUse → tool → PostToolUse). Captures every agent request via a
-# stdlib HTTP stub and asserts the X-License-Token forwarding contract
-# across Free / Pro-env / Pro-file scenarios + the PreToolUse-deny path.
+# stdlib HTTP stub and asserts that the retired Plugin Pro X-License-Token
+# never reaches the wire (Free, token-in-env and token-file scenarios) plus
+# the PreToolUse-deny path.
 #
 # What this catches that the existing tests don't:
 #   - Manifest-driven hook discovery breaking (e.g. someone renames a
 #     script but forgets hooks.json)
 #   - Lifecycle ordering regressions (PostToolUse running without
 #     PreToolUse first)
-#   - X-License-Token NOT reaching the wire on a path that's supposed
-#     to forward it (Pro tier silent regression)
-#   - .mcp.json's headersHelper dropping X-License-Token (claude#56)
+#   - the retired X-License-Token reappearing on a hook request or in
+#     .mcp.json's headersHelper output
 
 on:
   pull_request:

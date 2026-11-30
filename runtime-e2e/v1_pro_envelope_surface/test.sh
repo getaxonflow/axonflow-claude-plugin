@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# V1 Plugin Pro envelope-surface runtime proof for the Claude Code plugin.
+# upgrade envelope-surface runtime proof for the Claude Code plugin.
 #
 # Drives the plugin's REAL upgrade-prompt helper (`scripts/upgrade-prompt.sh`)
 # against a REAL 429 envelope captured live from the REAL hosted agent at
@@ -8,7 +8,7 @@
 # the bytes the agent emitted to the wire seconds earlier.
 #
 # Why drive the helper directly (instead of running the full hook end-to-end):
-#   The agent emits the V1 Plugin Pro 429 envelope on
+#   The agent emits the 429 upgrade envelope on
 #   `/api/v1/audit/tool-call` (and other apiAuthMiddleware-routed paths).
 #   The plugin's hooks call `/api/v1/mcp-server` which authenticates via
 #   `authenticateMCPServerRequest` and currently does NOT route through
@@ -36,8 +36,10 @@ PLUGIN_DIR="$(cd "$SCRIPT_DIR/../.." && pwd)"
 HELPER="${PLUGIN_DIR}/scripts/upgrade-prompt.sh"
 
 AGENT_URL="${AGENT_URL:-https://try.getaxonflow.com}"
-EXPECTED_WORDING="Pro raises this to 2,000/day"
-EXPECTED_BUY_URL="https://buy.stripe.com/bJe28qbztcdVchjdkw8k800"
+EXPECTED_WORDING="Hosted Starter replaces the daily limit"
+# The plugin prints its OWN statement of the limit, never the server's wording.
+EXPECTED_FACT="Daily governed-event limit reached on the Free tier"
+EXPECTED_BUY_URL="https://getaxonflow.com/pricing/"
 
 UTC_TS=$(date -u +%Y%m%dT%H%M%SZ)
 EVIDENCE="$SCRIPT_DIR/EVIDENCE/$UTC_TS"
@@ -196,7 +198,7 @@ fi
 
 # ---------------------------------------------------------------------------
 # Step 3: one call to /api/v1/audit/tool-call — apiAuthMiddleware sees
-# daily_usage at the cap and emits the V1 Plugin Pro 429 envelope.
+# daily_usage at the cap and emits the 429 upgrade envelope.
 # ---------------------------------------------------------------------------
 echo "Step 3: capture wire envelope from /api/v1/audit/tool-call (expect 429 V1 envelope)"
 PAYLOAD='{"tool_name":"v1_envelope_e2e","caller_name":"runtime_e2e","tool_type":"runtime_e2e","input":{"probe":"daily_quota_envelope"},"success":true}'
@@ -232,6 +234,12 @@ fail() { echo "FAIL: $1"; PASS=false; }
 WORD=$(jq -r '.upgrade.wording // empty' "$ENVELOPE_BODY")
 echo "$WORD" | grep -qF "$EXPECTED_WORDING" || fail "envelope.upgrade.wording missing locked phrase '$EXPECTED_WORDING'"
 [ "$(jq -r '.upgrade.buy_url // empty' "$ENVELOPE_BODY")" = "$EXPECTED_BUY_URL" ] || fail "envelope.upgrade.buy_url unexpected"
+# Plugin Pro is retired: current servers send "HostedStarter"; an older server
+# still sends "Pro". The plugin displays either as Hosted Starter.
+case "$(jq -r '.upgrade.tier // empty' "$ENVELOPE_BODY")" in
+  HostedStarter|Pro) ;;
+  *) fail "envelope.upgrade.tier not HostedStarter or Pro" ;;
+esac
 
 H_TIER=$(grep -i '^x-axonflow-tier-limit:' "$ENVELOPE_HEADERS" | tr -d '\r' | awk '{print $2}')
 [ "$H_TIER" = "daily_quota" ] || fail "X-Axonflow-Tier-Limit header missing/wrong: '$H_TIER'"
@@ -258,15 +266,18 @@ if [ "$HELPER_RC" -ne 0 ]; then
   fail "axonflow_handle_envelope_response rc=$HELPER_RC (expected 0 — envelope detected)"
 fi
 
-if ! grep -qF "$EXPECTED_WORDING" "$HELPER_ERR"; then
-  fail "helper stderr missing locked wording '$EXPECTED_WORDING'"
+if grep -qF "$EXPECTED_WORDING" "$HELPER_ERR"; then
+  fail "helper stderr echoed the server's upsell wording '$EXPECTED_WORDING'"
+fi
+if ! grep -qF "$EXPECTED_FACT" "$HELPER_ERR"; then
+  fail "helper stderr missing the plugin's limit statement '$EXPECTED_FACT'"
   echo "--- helper_stderr.log ---"
   cat "$HELPER_ERR"
   echo "--- end ---"
 fi
 
-if ! grep -qF "$EXPECTED_BUY_URL" "$HELPER_ERR"; then
-  fail "helper stderr missing buy URL '$EXPECTED_BUY_URL'"
+if ! grep -qF "Upgrade to Hosted Starter: $EXPECTED_BUY_URL" "$HELPER_ERR"; then
+  fail "helper stderr missing 'Upgrade to Hosted Starter: $EXPECTED_BUY_URL'"
 fi
 
 if [ -s "$HELPER_OUT" ]; then
@@ -316,7 +327,7 @@ HELPER_ERR2="$EVIDENCE/helper_stderr_run2.log"
   . "$HELPER"
   axonflow_handle_envelope_response "$TRIP_HTTP" "$ENVELOPE_BODY" "$ENVELOPE_HEADERS"
 ) >/dev/null 2>"$HELPER_ERR2"
-if grep -qF "$EXPECTED_WORDING" "$HELPER_ERR2"; then
+if grep -qF "$EXPECTED_FACT" "$HELPER_ERR2"; then
   fail "wording was re-emitted on second handler invocation — once-per-day stamp not honoured"
 fi
 
@@ -324,7 +335,7 @@ fi
 # Summary
 # ---------------------------------------------------------------------------
 {
-  echo "Claude plugin V1 Plugin Pro envelope-surface runtime proof — $UTC_TS"
+  echo "Claude plugin upgrade envelope-surface runtime proof — $UTC_TS"
   echo "AGENT_URL=$AGENT_URL"
   echo "TENANT=$TENANT"
   echo "Cap tripped at request: $(awk 'END{print $1}' "$TRIP_LOG")"
@@ -335,7 +346,7 @@ fi
 
 if $PASS; then
   echo
-  echo "PASS — Claude plugin surfaces the V1 Plugin Pro envelope and honours back-off"
+  echo "PASS — Claude plugin surfaces the upgrade envelope and honours back-off"
   exit 0
 else
   echo

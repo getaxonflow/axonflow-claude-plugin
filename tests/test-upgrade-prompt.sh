@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Unit tests for scripts/upgrade-prompt.sh — V1 Plugin Pro envelope handling.
+# Unit tests for scripts/upgrade-prompt.sh — upgrade envelope handling.
 #
 # Exercises every branch of axonflow_handle_envelope_response +
 # axonflow_throttle_active using captured envelope shapes that match the
@@ -119,15 +119,17 @@ mk_body_429_daily_quota() {
   "window": "daily_utc",
   "resets_at": "2099-12-31T23:59:59Z",
   "upgrade": {
-    "tier": "Pro",
-    "wording": "Daily limit reached on Free tier (200 events). Pro raises this to 2,000/day. Resets at midnight UTC.",
+    "tier": "HostedStarter",
+    "wording": "Daily limit reached on Free tier (200 events). Hosted Starter replaces the daily limit with a monthly allowance. Resets at midnight UTC.",
     "compare_url": "https://getaxonflow.com/pricing/",
-    "buy_url": "https://buy.stripe.com/bJe28qbztcdVchjdkw8k800"
+    "buy_url": "https://example.test/hosted-starter/buy"
   }
 }
 EOF
 }
 
+# Older servers (before Plugin Pro was retired) send upgrade.tier "Pro"; this
+# fixture keeps that shape so the plugin's display stays compatible with them.
 mk_body_403_active_policies() {
   cat <<'EOF'
 {
@@ -140,7 +142,7 @@ mk_body_403_active_policies() {
     "tier": "Pro",
     "wording": "Free tier supports 2 active custom policies. Delete one to make room, or Pro removes the cap.",
     "compare_url": "https://getaxonflow.com/pricing/",
-    "buy_url": "https://buy.stripe.com/bJe28qbztcdVchjdkw8k800"
+    "buy_url": "https://buy.stripe.com/test_retired_link"
   }
 }
 EOF
@@ -157,7 +159,7 @@ mk_body_jsonrpc_wrapped_envelope() {
     "content": [
       {
         "type": "text",
-        "text": "{\n  \"error\": \"Free tier supports 2 active custom policies. Delete one to make room, or Pro removes the cap.\",\n  \"limit_type\": \"active_policies\",\n  \"tier\": \"Free\",\n  \"limit\": 2,\n  \"remaining\": 0,\n  \"upgrade\": {\n    \"tier\": \"Pro\",\n    \"wording\": \"Free tier supports 2 active custom policies. Delete one to make room, or Pro removes the cap.\",\n    \"compare_url\": \"https://getaxonflow.com/pricing/\",\n    \"buy_url\": \"https://buy.stripe.com/bJe28qbztcdVchjdkw8k800\"\n  }\n}"
+        "text": "{\n  \"error\": \"Free tier supports 2 active custom policies. Delete one to make room, or Pro removes the cap.\",\n  \"limit_type\": \"active_policies\",\n  \"tier\": \"Free\",\n  \"limit\": 2,\n  \"remaining\": 0,\n  \"upgrade\": {\n    \"tier\": \"Pro\",\n    \"wording\": \"Free tier supports 2 active custom policies. Delete one to make room, or Pro removes the cap.\",\n    \"compare_url\": \"https://getaxonflow.com/pricing/\",\n    \"buy_url\": \"https://buy.stripe.com/test_retired_link\"\n  }\n}"
       }
     ],
     "isError": true
@@ -216,8 +218,11 @@ test_429_daily_quota() {
   local rc=$?
 
   assert_eq "rc == 0 (envelope detected)" "0" "$rc"
-  assert_contains "stderr carries locked wording" "$(cat "$stderr_out")" "Pro raises this to 2,000/day"
-  assert_contains "stderr carries Pro upgrade pointer" "$(cat "$stderr_out")" "https://buy.stripe.com/bJe28qbztcdVchjdkw8k800"
+  assert_contains "stderr states the limit fact" "$(cat "$stderr_out")" "Daily governed-event limit reached on the Free tier (limit 200)"
+  assert_not_contains "stderr does not echo the server's upsell wording" "$(cat "$stderr_out")" "replaces the daily limit"
+  assert_contains "stderr points at the public pricing page" "$(cat "$stderr_out")" "Upgrade to Hosted Starter: https://getaxonflow.com/pricing/"
+  assert_not_contains "stderr does not print the envelope buy_url" "$(cat "$stderr_out")" "example.test/hosted-starter/buy"
+  assert_not_contains "stderr carries no buy.stripe.com URL" "$(cat "$stderr_out")" "buy.stripe.com"
 
   # Throttle file stamped, deadline in the future.
   local tf="$cache/axonflow/throttle-until"
@@ -256,7 +261,7 @@ test_403_active_policies() {
   local rc=$?
 
   assert_eq "rc == 0 (envelope detected)" "0" "$rc"
-  assert_contains "stderr carries active_policies wording" "$(cat "$stderr_out")" "Free tier supports 2 active custom policies"
+  assert_contains "stderr carries the active_policies fact" "$(cat "$stderr_out")" "Active custom policy limit reached on the Free tier"
 
   local tf="$cache/axonflow/throttle-until"
   assert_eq "throttle file exists despite no resets_at" "yes" "$([ -f "$tf" ] && echo yes || echo no)"
@@ -288,7 +293,7 @@ test_jsonrpc_wrapped_envelope() {
   local rc=$?
 
   assert_eq "rc == 0 (wrapped envelope detected)" "0" "$rc"
-  assert_contains "stderr carries wrapped wording" "$(cat "$stderr_out")" "Free tier supports 2 active custom policies"
+  assert_contains "stderr carries the wrapped active_policies fact" "$(cat "$stderr_out")" "Active custom policy limit reached on the Free tier"
 
   rm -f "$body" "$headers" "$stderr_out"
 }
@@ -371,9 +376,9 @@ test_once_per_day_stamp() {
   axonflow_handle_envelope_response "429" "$body" "$headers" 2>"$stderr1"
   axonflow_handle_envelope_response "429" "$body" "$headers" 2>"$stderr2"
 
-  assert_contains "first invocation prints wording" "$(cat "$stderr1")" "Pro raises this to 2,000/day"
+  assert_contains "first invocation prints wording" "$(cat "$stderr1")" "Daily governed-event limit reached on the Free tier"
   assert_not_contains "second invocation suppresses wording (once-per-day)" \
-    "$(cat "$stderr2")" "Pro raises this to 2,000/day"
+    "$(cat "$stderr2")" "Daily governed-event limit reached on the Free tier"
 
   rm -f "$body" "$headers" "$stderr1" "$stderr2"
 }
@@ -682,9 +687,115 @@ test_envelope_not_suppressed_by_auth_stamp() {
 
   axonflow_handle_envelope_response "429" "$body" "$headers" 2>"$stderr_out"
   assert_contains "envelope wording fires despite pre-stamped auth-failure file" \
-    "$(cat "$stderr_out")" "Pro raises this to 2,000/day"
+    "$(cat "$stderr_out")" "Daily governed-event limit reached on the Free tier"
 
   rm -f "$body" "$headers" "$stderr_out"
+}
+
+# ---------------------------------------------------------------------------
+# Test 15: the prompt is the plugin's OWN text, never the server's upsell
+# wording. upgrade.tier "HostedStarter" adds the Hosted Starter link;
+# any other value (an older server's "Pro") prints the limit fact only.
+# ---------------------------------------------------------------------------
+test_upgrade_tier_display_both_values() {
+  local tier body stderr_out cache rc
+  for tier in Pro HostedStarter; do
+    cache=$(mk_tmp_cache)
+    export XDG_CACHE_HOME="$cache"
+    unset _AXONFLOW_UPGRADE_PROMPT_LOADED
+    # shellcheck disable=SC1090
+    . "$HELPER"
+    body=$(mktemp)
+    printf '{"error":"limit","limit_type":"daily_quota","tier":"Free","limit":200,"upgrade":{"tier":"%s","wording":"SERVER-UPSELL Pro raises this to 2,000/day.","compare_url":"https://example.test/compare","buy_url":"https://example.test/buy"}}' "$tier" >"$body"
+    stderr_out=$(mktemp)
+    axonflow_handle_envelope_response "429" "$body" /dev/null 2>"$stderr_out"
+    rc=$?
+    assert_eq "tier=$tier: envelope detected" "0" "$rc"
+    assert_contains "tier=$tier: states the limit fact" "$(cat "$stderr_out")" "Daily governed-event limit reached on the Free tier (limit 200)"
+    assert_not_contains "tier=$tier: server upsell wording not printed" "$(cat "$stderr_out")" "SERVER-UPSELL"
+    assert_eq "tier=$tier: no 'Pro' in the prompt" "no" "$(grep -qw 'Pro' "$stderr_out" && echo yes || echo no)"
+    if [ "$tier" = "HostedStarter" ]; then
+      assert_contains "tier=$tier: names Hosted Starter with the pricing page" "$(cat "$stderr_out")" "Upgrade to Hosted Starter: https://getaxonflow.com/pricing/"
+      assert_not_contains "tier=$tier: no buy_url" "$(cat "$stderr_out")" "example.test/buy"
+      assert_not_contains "tier=$tier: no compare_url" "$(cat "$stderr_out")" "example.test/compare"
+    else
+      assert_not_contains "tier=$tier: no upgrade line" "$(cat "$stderr_out")" "Upgrade"
+      assert_not_contains "tier=$tier: no buy_url" "$(cat "$stderr_out")" "example.test/buy"
+    fi
+    rm -rf "$body" "$stderr_out" "$cache"
+  done
+}
+
+# ---------------------------------------------------------------------------
+# Test 16: an envelope with no upgrade object prints the limit fact only;
+# no upsell, no Plugin Pro, no price.
+# ---------------------------------------------------------------------------
+test_fallback_wording_names_hosted_starter() {
+  local cache body stderr_out
+  cache=$(mk_tmp_cache)
+  export XDG_CACHE_HOME="$cache"
+  unset _AXONFLOW_UPGRADE_PROMPT_LOADED
+  # shellcheck disable=SC1090
+  . "$HELPER"
+  body=$(mktemp)
+  printf '%s' '{"limit_type":"daily_quota","tier":"Free"}' >"$body"
+  stderr_out=$(mktemp)
+  axonflow_handle_envelope_response "429" "$body" /dev/null 2>"$stderr_out"
+  assert_contains "no upgrade object: limit fact printed" "$(cat "$stderr_out")" "Daily governed-event limit reached on the Free tier"
+  assert_not_contains "no upgrade object: no upgrade line" "$(cat "$stderr_out")" "Upgrade"
+  assert_eq "no upgrade object: no 'Pro' or price" "no" "$(grep -qE '(^|[^A-Za-z])Pro([^A-Za-z]|$)|[$][0-9]|9[.]99' "$stderr_out" && echo yes || echo no)"
+  assert_eq "deny reason and post alert have no 'Pro'" "no" "$(printf '%s\n%s\n' "$AXONFLOW_LIMIT_DENY_REASON" "$AXONFLOW_LIMIT_POST_ALERT" | grep -qw 'Pro' && echo yes || echo no)"
+  rm -rf "$body" "$stderr_out" "$cache"
+}
+
+# ---------------------------------------------------------------------------
+# Test 17: a buy_url on buy.stripe.com (older self-hosted servers) is never
+# printed. The link is always the public pricing page, never buy_url or
+# compare_url.
+# ---------------------------------------------------------------------------
+test_stripe_buy_url_never_printed() {
+  local cache body stderr_out case_name compare want
+  for case_name in with_compare without_compare; do
+    cache=$(mk_tmp_cache)
+    export XDG_CACHE_HOME="$cache"
+    unset _AXONFLOW_UPGRADE_PROMPT_LOADED
+    # shellcheck disable=SC1090
+    . "$HELPER"
+    if [ "$case_name" = "with_compare" ]; then
+      compare=',"compare_url":"https://example.test/compare"'; want="https://getaxonflow.com/pricing/"
+    else
+      compare=''; want="https://getaxonflow.com/pricing/"
+    fi
+    body=$(mktemp)
+    printf '{"limit_type":"active_policies","tier":"Free","limit":2,"upgrade":{"tier":"HostedStarter","wording":"x","buy_url":"https://buy.stripe.com/test_retired_link"%s}}' "$compare" >"$body"
+    stderr_out=$(mktemp)
+    axonflow_handle_envelope_response "403" "$body" /dev/null 2>"$stderr_out"
+    assert_not_contains "$case_name: buy.stripe.com URL NOT printed" "$(cat "$stderr_out")" "buy.stripe.com"
+    assert_contains "$case_name: link is the pricing page $want" "$(cat "$stderr_out")" "Upgrade to Hosted Starter: $want"
+    assert_not_contains "$case_name: no compare_url" "$(cat "$stderr_out")" "example.test/compare"
+    rm -rf "$body" "$stderr_out" "$cache"
+  done
+}
+
+# ---------------------------------------------------------------------------
+# Test 18: an older server's envelope (tier Pro, Pro wording, Stripe link)
+# prints the limit fact only.
+# ---------------------------------------------------------------------------
+test_older_server_envelope_prints_fact_only() {
+  local cache body stderr_out
+  cache=$(mk_tmp_cache)
+  export XDG_CACHE_HOME="$cache"
+  unset _AXONFLOW_UPGRADE_PROMPT_LOADED
+  # shellcheck disable=SC1090
+  . "$HELPER"
+  body=$(mktemp); mk_body_403_active_policies >"$body"
+  stderr_out=$(mktemp)
+  axonflow_handle_envelope_response "403" "$body" /dev/null 2>"$stderr_out"
+  assert_contains "older server: limit fact printed" "$(cat "$stderr_out")" "Active custom policy limit reached on the Free tier (limit 2)"
+  assert_not_contains "older server: Pro wording not printed" "$(cat "$stderr_out")" "Pro removes the cap"
+  assert_not_contains "older server: no upgrade line" "$(cat "$stderr_out")" "Upgrade"
+  assert_not_contains "older server: buy.stripe.com URL NOT printed" "$(cat "$stderr_out")" "buy.stripe.com"
+  rm -rf "$body" "$stderr_out" "$cache"
 }
 
 # ---------------------------------------------------------------------------
@@ -706,6 +817,14 @@ run_test "T13: 401 nudge fires despite pre-stamped envelope file (#2275 v1.5.2 f
   test_401_separate_stamp_not_suppressed_by_envelope_stamp
 run_test "T14: envelope nudge fires despite pre-stamped auth-failure file" \
   test_envelope_not_suppressed_by_auth_stamp
+run_test "T15: plugin's own text; Hosted Starter link only for upgrade.tier HostedStarter" \
+  test_upgrade_tier_display_both_values
+run_test "T16: no upgrade object prints the limit fact only" \
+  test_fallback_wording_names_hosted_starter
+run_test "T17: a buy.stripe.com buy_url is never printed" \
+  test_stripe_buy_url_never_printed
+run_test "T18: an older server's envelope prints the limit fact only" \
+  test_older_server_envelope_prints_fact_only
 
 echo
 echo "==============================="

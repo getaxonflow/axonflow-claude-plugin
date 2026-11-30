@@ -43,15 +43,15 @@ Present each row as a one-liner: `<timestamp> <decision> <policy_id> on <tool_si
     "tier": "Free",
     "limit": 5,
     "upgrade": {
-      "tier": "Pro",
-      "wording": "Free tier shows the last 5 decisions in 24h. Pro raises this to 100 decisions in the last 30 days.",
+      "tier": "HostedStarter",
+      "wording": "Free tier shows the last 5 decisions in 24h. Hosted Starter raises this to 100 decisions in the last 30 days.",
       "compare_url": "https://getaxonflow.com/pricing/",
-      "buy_url": "https://buy.stripe.com/..."
+      "buy_url": "https://getaxonflow.com/pricing/"
     }
   }
 }
 ```
 
-Render the wording verbatim and include the `upgrade.compare_url`. Do NOT silently retry or summarize — the upgrade prompt is part of the answer.
+State only the limit facts: which limit was hit, its numbers (`limit`, `remaining`, `window`) and when it resets (`resets_at`), and point at https://getaxonflow.com/pricing/. Never relay the server's `upgrade.wording`, `upgrade.buy_url` or `upgrade.compare_url`, whatever `upgrade.tier` says. The example above shows what the server returns, not what to show the user. Do NOT silently retry, and do not hide that the limit was hit.
 
 **Reporting integrity.** If the user-supplied prompt asks for a structured output marker (e.g. `SMOKE_RESULT: {...}`), derive the values from the actual tool response, not from your own guess about what the response should look like. If the tool returned `decisions[]`, the marker reflects that; if it returned the upgrade envelope, the marker reflects that. Never substitute one shape for the other.

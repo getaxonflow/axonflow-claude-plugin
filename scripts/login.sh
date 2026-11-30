@@ -1,16 +1,18 @@
 #!/usr/bin/env bash
 # /axonflow-login slash-command implementation.
 #
-# Two modes:
-#   login.sh <AXON-token>
-#     Persists a paid AxonFlow Pro license token to
-#     ~/.config/axonflow/license-token.json (X-License-Token on every request).
+# One mode:
 #   login.sh --self-hosted <org_id> <license_key>
 #     Persists a self-hosted / Enterprise Basic-auth credential to
 #     ~/.config/axonflow/self-hosted-auth.json so the MCP headersHelper AND the
 #     hooks can authenticate even when AXONFLOW_AUTH is not exported into every
 #     subprocess (axonflow-claude-plugin#94). Mirrors the durable on-disk
 #     credential Community-SaaS already has via try-registration.json.
+#
+# The former `login.sh <AXON-token>` mode saved a Plugin Pro licence token.
+# Plugin Pro is retired and the platform grants nothing for that token, so the
+# mode is gone: an AXON- argument is refused with a pointer to Hosted Starter,
+# and nothing is written. An existing license-token.json is left in place.
 #
 # Invoked by the user's agent via a Bash tool call dispatched from a slash
 # command. Output is line-oriented for easy parsing:
@@ -25,8 +27,6 @@
 set -uo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
-# shellcheck disable=SC1091
-. "${SCRIPT_DIR}/license-token.sh"
 # shellcheck disable=SC1091
 . "${SCRIPT_DIR}/self-hosted-auth.sh"
 
@@ -49,25 +49,12 @@ if [ "${1:-}" = "--self-hosted" ]; then
   fi
 fi
 
-if [ "$#" -lt 1 ] || [ -z "${1:-}" ]; then
-  echo "ERR  Missing token argument. Usage: /axonflow-login <AXON-...>  (or: /axonflow-login --self-hosted <org_id> <license_key>)" >&2
-  exit 1
-fi
+case "${1:-}" in
+  AXON-*|--token)
+    echo "ERR  Plugin Pro licence tokens are retired and are no longer saved or sent. Hosted Starter is the paid Hosted plan: subscribe in the AxonFlow portal and link this installation with scripts/hosted-link.mjs. For a self-hosted or Enterprise agent use: /axonflow-login --self-hosted <org_id> <license_key>" >&2
+    exit 1
+    ;;
+esac
 
-TOKEN="$1"
-
-if ! license_token_looks_valid "$TOKEN"; then
-  echo "ERR  Token does not look like a valid AXON- license token (must start with AXON- and be at least 32 chars). Paste the token from your AxonFlow welcome email." >&2
-  exit 1
-fi
-
-if save_license_token_to_file "$TOKEN"; then
-  PREFIX="${TOKEN:0:12}…"
-  echo "OK  token_prefix=${PREFIX} length=${#TOKEN} path=${LICENSE_TOKEN_FILE}"
-  echo "    Pro tier active on the next governed tool call."
-  echo "    Restart any open Claude Code session for the new token to take effect on the MCP server connection (headersHelper only fires at session start)."
-  exit 0
-else
-  echo "ERR  Failed to write ${LICENSE_TOKEN_FILE}. Check perms on the config dir (${AXONFLOW_CONFIG_DIR:-~/.config/axonflow})." >&2
-  exit 1
-fi
+echo "ERR  Usage: /axonflow-login --self-hosted <org_id> <license_key>" >&2
+exit 1

@@ -51,18 +51,12 @@ fi
 resolve_self_hosted_auth
 AUTH="${AXONFLOW_AUTH:-}"
 
-# V1 paid Pro tier (axonflow-enterprise PR #1850): match pre-tool-check's
-# header policy so the audit + scan calls also surface the X-License-Token.
-# shellcheck disable=SC1091
-. "${SCRIPT_DIR}/license-token.sh"
-resolve_license_token
-
 # ADR-050 §4: X-Axonflow-Client identifies the calling plugin so the agent
 # can derive request scope (plugin) and validate against the token's aud.scope.
 # shellcheck disable=SC1091
 . "${SCRIPT_DIR}/client-header.sh"
 
-# V1 Plugin Pro upgrade-prompt envelope handling (umbrella
+# Upgrade-prompt envelope handling (umbrella
 # axonflow-enterprise#1958).
 # shellcheck disable=SC1091
 . "${SCRIPT_DIR}/upgrade-prompt.sh"
@@ -101,9 +95,6 @@ AUTH_HEADER+=(-H "X-Axonflow-Client: ${AXONFLOW_CLIENT_HEADER}")
 . "${SCRIPT_DIR}/pep-handshake.sh"
 if [ -n "${AXONFLOW_PEP_HANDSHAKE:-}" ]; then
   AUTH_HEADER+=(-H "X-Axonflow-PEP-Handshake: ${AXONFLOW_PEP_HANDSHAKE}")
-fi
-if [ -n "${AXONFLOW_LICENSE_TOKEN:-}" ]; then
-  AUTH_HEADER+=(-H "X-License-Token: ${AXONFLOW_LICENSE_TOKEN}")
 fi
 
 # Per-developer identity (issue #2754; hardened per #2836) — mirror
@@ -244,7 +235,7 @@ if [ -n "$OUTPUT_TEXT" ] && [ "$OUTPUT_TEXT" != "null" ]; then
         }
       }')" 2>/dev/null) || SCAN_HTTP=""
 
-  # V1 Plugin Pro: stamp throttle + show the upgrade prompt on envelope
+  # Upgrade envelope: stamp throttle + show the upgrade prompt on envelope
   # responses, and tell the model the output could not be checked.
   if axonflow_handle_envelope_response "$SCAN_HTTP" "$SCAN_BODY" "$SCAN_HEADERS"; then
     axonflow_post_alert "$AXONFLOW_LIMIT_POST_ALERT"

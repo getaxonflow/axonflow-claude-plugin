@@ -1,9 +1,9 @@
-# Runtime E2E — Claude can invoke each V1 Plugin Pro MCP tool
+# Runtime E2E — Claude can invoke each tenant identity and tier MCP tool
 
 Drives the **real `claude` CLI** with the plugin loaded against the
 **real hosted AxonFlow agent** at `https://try.getaxonflow.com` and
-asserts that the AI model can actually invoke each of the five V1 Plugin
-Pro MCP tools end-to-end. Per HARD RULE #0
+asserts that the AI model can actually invoke each of the five tenant identity and tier
+MCP tools end-to-end. Per HARD RULE #0
 (`feedback_runtime_proof_is_definition_of_done.md`) — every byte that
 flows through the test came from the real plugin, real CLI, real agent,
 real DB.
@@ -32,22 +32,22 @@ the plugin's MCP-server identity (`.claude-plugin/plugin.json` name=
 
 | # | Tool                              | Free-tier expectation                                                                    |
 |---|-----------------------------------|------------------------------------------------------------------------------------------|
-| 1 | `axonflow_list_pro_features`      | Invoked → 5 differentiators + `9.99` price + locked V1 buy URL                           |
-| 2 | `axonflow_get_cost_estimate`      | **Hidden** from `init.tools` (Pro-only per ADR-049 §5; assert absence, don't invoke)     |
+| 1 | `axonflow_list_hosted_starter_features` | Invoked → `success: true`, plan `Hosted Starter`, tier `HostedStarter`             |
+| 2 | `axonflow_get_cost_estimate`      | **Hidden** from `init.tools` (Hosted Starter only, ADR-049 §5; assert absence, do not invoke)|
 | 3 | `axonflow_request_approval`       | Invoked → `approval_id` non-empty                                                        |
 | 4 | `axonflow_create_tenant_policy`   | Invoked → policy `id` non-empty (uses a benign `pattern` so static policies don't block) |
 | 5 | `axonflow_get_tenant_id`          | Invoked → matching `tenant_id` + `upgrade_url` to `getaxonflow.com/pricing`              |
 
 ## Why test 2 asserts hidden, not invoked
 
-`axonflow_get_cost_estimate` is the V1 Pro paywall tool. The agent
-**only** advertises it to Pro-tier sessions — a Free-tier `tools/list`
+`axonflow_get_cost_estimate` is the Hosted Starter paywall tool. The agent
+**only** advertises it to Hosted Starter sessions — a Free-tier `tools/list`
 call doesn't include it at all, so the agent literally cannot invoke
 it. The locked V1 envelope shape (`limit_type=feature_pro_only` + buy
 URL) is exercised end-to-end against the wire by
 `axonflow-openclaw-plugin/runtime-e2e/v1_pro_proxy_tools/test.sh` which
 calls the MCP tool directly via JSON-RPC and bypasses tier gating. The
-two tests cover the same Pro-only contract from opposite directions:
+two tests cover the same paid-tier-only contract from opposite directions:
 the OpenClaw test proves the wire shape; this test proves the visibility
 gate.
 
@@ -91,11 +91,12 @@ unavailable:
 
 ## License-token isolation
 
-The plugin's `scripts/mcp-auth-headers.sh` auto-loads
-`~/.config/axonflow/license-token.json` on every invocation and stamps
-its bytes into the `X-License-Token` header. If a previous Pro-tier
-session left a token on disk for tenant A and the current run targets
-tenant B, the agent's `PluginClaimMiddleware` rejects the request as a
+Plugin Pro is retired and this plugin no longer reads
+`~/.config/axonflow/license-token.json` or sends `X-License-Token`. The
+suite still moves the file aside so a run against an older plugin build
+is hermetic: that build stamped the file's bytes into the
+`X-License-Token` header, and if a previous session left a token on disk
+for tenant A and the current run targets tenant B, the agent's `PluginClaimMiddleware` rejects the request as a
 cross-tenant token binding violation — which surfaces as
 `mcp_servers: [{...,"status":"failed"}]` in the stream-json, NOT a tier
 downgrade.

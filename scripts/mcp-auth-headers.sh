@@ -44,12 +44,10 @@ export AXONFLOW_MCP_HEADERS_HELPER=1
 # shellcheck disable=SC1091
 . "${SCRIPT_DIR}/community-saas-bootstrap.sh"
 
-# V1 paid Pro tier (axonflow-enterprise PR #1850): also resolve the paid-tier
-# license token so MCP-server traffic carries X-License-Token alongside the
-# Basic auth credential. Same env-then-file precedence as the hooks.
-# shellcheck disable=SC1091
-. "${SCRIPT_DIR}/license-token.sh"
-resolve_license_token
+# The retired Plugin Pro licence token is NOT sent. AXONFLOW_LICENSE_TOKEN and
+# ~/.config/axonflow/license-token.json are ignored: the platform no longer
+# grants anything for X-License-Token. tests/test-no-license-token-header.sh
+# pins this for both this script and the .mcp.json inline resolver.
 
 # ADR-050 §4: every governed request to the agent carries X-Axonflow-Client
 # so the agent can derive request scope (plugin) and validate it against the
@@ -89,33 +87,20 @@ resolve_user_identity
 resolve_user_token
 
 AUTH="${AXONFLOW_AUTH:-}"
-LICENSE_TOKEN="${AXONFLOW_LICENSE_TOKEN:-}"
 CLIENT_HEADER="${AXONFLOW_CLIENT_HEADER}"
 USER_EMAIL="${AXONFLOW_USER_EMAIL_RESOLVED:-}"
 USER_TOKEN="${AXONFLOW_USER_TOKEN:-}"
-
-# Cross-deployment safety: drop X-License-Token when the cached token
-# is a community-saas-issued (aud=community_saas_plugin) but the user
-# has pointed AXONFLOW_ENDPOINT at a non-try.getaxonflow.com host.
-# Otherwise the self-hosted v9 platform would receive a token signed
-# with the community-saas Ed25519 key it can't verify and silently
-# fail MCP auth with HTTP 401. See license-token.sh comment block.
-if [ -n "$LICENSE_TOKEN" ] && ! license_token_endpoint_compatible; then
-  LICENSE_TOKEN=""
-fi
 
 # Build the JSON header object via jq when available so values are json-escaped
 # correctly. Each optional header is added only when its value is non-empty, so
 # X-User-Email (issue #2754) is omitted cleanly when no identity resolves —
 # never an empty header. X-Axonflow-Client always ships (ADR-050 §4). Without
-# jq, fall back to a hand-quoted shape (X-License-Token needs careful escaping
-# so it is dropped on this legacy path; per-call hooks still ship it).
+# jq, fall back to a hand-quoted shape.
 if command -v jq &>/dev/null; then
   jq -nc \
-    --arg auth "$AUTH" --arg lt "$LICENSE_TOKEN" --arg ch "$CLIENT_HEADER" --arg ue "$USER_EMAIL" --arg ut "$USER_TOKEN" \
+    --arg auth "$AUTH" --arg ch "$CLIENT_HEADER" --arg ue "$USER_EMAIL" --arg ut "$USER_TOKEN" \
     '{}
      | (if $auth != "" then . + {"Authorization": ("Basic " + $auth)} else . end)
-     | (if $lt   != "" then . + {"X-License-Token": $lt} else . end)
      | (if $ue   != "" then . + {"X-User-Email": $ue} else . end)
      | (if $ut   != "" then . + {"X-User-Token": $ut} else . end)
      | . + {"X-Axonflow-Client": $ch}'
@@ -126,9 +111,7 @@ else
   fi
   # X-User-Token is safe to hand-quote on the no-jq path: resolve_user_token
   # only exports values that pass the wire-safety check (no quote/backslash/
-  # whitespace/control bytes), and the env path needs no jq. (X-License-Token
-  # stays dropped here — its resolver requires jq for the file path and its
-  # value is not strip-checked.)
+  # whitespace/control bytes), and the env path needs no jq.
   ut_frag=""
   if [ -n "$USER_TOKEN" ]; then
     ut_frag=", \"X-User-Token\": \"$USER_TOKEN\""
