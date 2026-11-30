@@ -50,6 +50,17 @@ assert_contains() {
     fi
 }
 
+assert_not_contains() {
+    local desc="$1" haystack="$2" needle="$3"
+    if echo "$haystack" | grep -qF "$needle"; then
+        echo "  FAIL: $desc (did not expect '$needle' in output)"
+        ((FAIL++)) || true
+    else
+        echo "  PASS: $desc"
+        ((PASS++)) || true
+    fi
+}
+
 assert_empty() {
     local desc="$1" actual="$2"
     if [ -z "$actual" ]; then
@@ -588,7 +599,8 @@ for trig in LIMIT_ENVELOPE_RESULT RESULT_NO_ALLOWED HTTP_429_ENVELOPE; do
     assert_eq "Exit code is 0 (structured deny output)" "0" "$EXIT_CODE"
     assert_contains "Decision is deny ($trig)" "$OUTPUT" '"deny"'
     if [ "$trig" != "RESULT_NO_ALLOWED" ]; then
-        assert_contains "Upgrade prompt still prints ($trig)" "$(cat "$TMP_CAP/stderr")" "W3Y-TEST-WORDING"
+        assert_contains "Limit prompt still prints ($trig)" "$(cat "$TMP_CAP/stderr")" "Daily governed-event limit reached on the Free tier (limit 25)"
+        assert_not_contains "Server upsell wording not relayed ($trig)" "$(cat "$TMP_CAP/stderr")" "W3Y-TEST-WORDING"
         assert_file_exists "throttle-until stamped ($trig)" "$TMP_CAP/axonflow/throttle-until"
     fi
     rm -rf "$TMP_CAP"
@@ -660,7 +672,8 @@ for trig in LIMIT_ENVELOPE_RESULT RESULT_NO_ALLOWED OUTPUT_BLOCKED; do
         assert_contains "Says the output could not be checked ($trig)" "$OUTPUT" "could not check this tool output"
     fi
     if [ "$trig" = "LIMIT_ENVELOPE_RESULT" ]; then
-        assert_contains "Upgrade prompt still prints" "$(cat "$TMP_CAP/stderr")" "W3Y-TEST-WORDING"
+        assert_contains "Limit prompt still prints" "$(cat "$TMP_CAP/stderr")" "Daily governed-event limit reached on the Free tier (limit 25)"
+        assert_not_contains "Server upsell wording not relayed" "$(cat "$TMP_CAP/stderr")" "W3Y-TEST-WORDING"
     fi
     rm -rf "$TMP_CAP"
 done

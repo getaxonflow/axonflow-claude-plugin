@@ -33,8 +33,6 @@
 
 set -uo pipefail
 
-SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
-
 # Endpoint resolution — mirror pre-tool-check.sh / recover.sh exactly so
 # the output reflects the same endpoint a governed call would hit.
 if [ -z "${AXONFLOW_ENDPOINT:-}" ] && [ -z "${AXONFLOW_AUTH:-}" ]; then

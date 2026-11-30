@@ -4,8 +4,10 @@
 # Sourceable helpers used by the plugin's hook scripts to:
 #   1. Detect the structured upgrade envelope on 429 / 403 responses
 #      from the AxonFlow agent.
-#   2. Surface the envelope's upgrade.wording to the operator on stderr,
-#      with a once-per-day stamp so the message doesn't spam every hook.
+#   2. Tell the operator on stderr which limit was hit, in the plugin's own
+#      words (never the server's upsell wording), plus the Hosted Starter
+#      link when the envelope names HostedStarter, with a once-per-day stamp
+#      so the message doesn't spam every hook.
 #   3. Honor the Retry-After header by stamping a throttle-until file —
 #      subsequent invocations short-circuit the network call locally
 #      until the deadline passes (matches the deadline carried in the
@@ -143,21 +145,50 @@ _axonflow_iso8601_to_epoch() {
   return 1
 }
 
-# axonflow_upgrade_plan_label <upgrade.tier>
-#   Display name for the envelope's upgrade.tier. Older servers send "Pro" and
-#   current ones send "HostedStarter"; both name the one paid Hosted plan, so
-#   both display as "Hosted Starter". Display only: nothing branches on it.
-axonflow_upgrade_plan_label() {
-  case "${1:-}" in
-    ""|Pro|HostedStarter|Hosted\ Starter) echo "Hosted Starter" ;;
-    *) echo "$1" ;;
+# _axonflow_limit_fact <limit_type> <limit> <resets_at>
+#   The plugin's OWN one-line statement of which limit was hit. The server's
+#   upgrade.wording is never printed: an older server's copy sells the retired
+#   Plugin Pro ("Pro raises this to ..."), and upsell copy is not the plugin's
+#   to relay. Only envelope FACTS are used: the limit type, the numeric limit
+#   and the reset time, each validated before it is printed.
+_axonflow_limit_fact() {
+  local limit_type="$1" limit="$2" resets_at="$3" fact
+  case "$limit_type" in
+    daily_quota)            fact="Daily governed-event limit reached on the Free tier" ;;
+    per_minute)             fact="Per-minute request limit reached" ;;
+    active_policies)        fact="Active custom policy limit reached on the Free tier" ;;
+    hitl_approvals_window)  fact="HITL approval limit reached for the last 7 days" ;;
+    feature_pro_only)       fact="This feature is not included in the Free tier" ;;
+    decision_list_size)     fact="Recent-decision list limit reached on the Free tier" ;;
+    *)                      fact="AxonFlow usage limit reached ($(printf '%s' "$limit_type" | tr -cd 'a-z_' | cut -c1-40))" ;;
   esac
+  if [[ "$limit" =~ ^[0-9]{1,9}$ ]]; then
+    fact="${fact} (limit ${limit})"
+  fi
+  fact="${fact}."
+  if [[ "$resets_at" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.]+(Z|[+-][0-9:]+)$ ]]; then
+    fact="${fact} Resets at ${resets_at}."
+  fi
+  printf '%s' "$fact"
+}
+
+# _axonflow_is_stripe_url <url>
+#   True for a buy.stripe.com link. Older self-hosted servers still send the
+#   retired Plugin Pro payment link as buy_url; it no longer issues anything,
+#   so the plugin never prints it.
+_axonflow_is_stripe_url() {
+  case "$1" in
+    http://buy.stripe.com*|https://buy.stripe.com*|*://*.buy.stripe.com*) return 0 ;;
+  esac
+  return 1
 }
 
 # axonflow_handle_envelope_response <http_code> <body_file> <headers_file>
 #   Detects the structured upgrade envelope on the response and, when
 #   present:
-#     - Emits upgrade.wording + buy URL to stderr (gated by once-per-day stamp)
+#     - Emits the plugin's own limit statement (plus the Hosted Starter link
+#       when the envelope names HostedStarter) to stderr, gated by a
+#       once-per-day stamp. The server's upgrade.wording is never printed.
 #     - Stamps the throttle-until file so subsequent hooks answer locally
 #       until the deadline passes (blocking while a hosted Free-tier limit
 #       holds; ruled 2026-09-14)
@@ -188,7 +219,7 @@ axonflow_handle_envelope_response() {
   #  (b) JSON-RPC wrapped (403 returned via /api/v1/mcp-server tools/call
   #      gates): `{ "result": { "content": [ {"type":"text","text":"<json>"}],
   #      "isError": true } }` where the text payload is the envelope.
-  local limit_type wording buy_url compare_url upgrade_tier resets_at
+  local limit_type limit buy_url compare_url upgrade_tier resets_at
   local envelope=""
   limit_type=$(jq -r '.limit_type // empty' "$body_file" 2>/dev/null)
   if [ -z "$limit_type" ]; then
@@ -203,7 +234,7 @@ axonflow_handle_envelope_response() {
     envelope=$(cat "$body_file" 2>/dev/null)
   fi
   if [ -n "$envelope" ]; then
-    wording=$(echo "$envelope" | jq -r '.upgrade.wording // .error // empty' 2>/dev/null)
+    limit=$(echo "$envelope" | jq -r '.limit // empty' 2>/dev/null)
     buy_url=$(echo "$envelope" | jq -r '.upgrade.buy_url // empty' 2>/dev/null)
     compare_url=$(echo "$envelope" | jq -r '.upgrade.compare_url // empty' 2>/dev/null)
     upgrade_tier=$(echo "$envelope" | jq -r '.upgrade.tier // empty' 2>/dev/null)
@@ -241,17 +272,22 @@ axonflow_handle_envelope_response() {
   # hook fire. The throttle-until file ensures we still back off the network
   # immediately even when the prompt is suppressed.
   if _axonflow_should_show_prompt_today; then
-    if [ -z "$wording" ]; then
-      wording="Free tier limit reached on AxonFlow. Hosted Starter raises the limits for hosted governance."
-    fi
-    if [ -z "$buy_url" ]; then
+    # The plugin's own text only (see _axonflow_limit_fact). The Hosted
+    # Starter link is shown only when the server names HostedStarter as the
+    # upgrade; an older server's "Pro" gets the limit fact and nothing else.
+    # A buy.stripe.com link is never printed: fall back to compare_url, else
+    # the public pricing page.
+    _axonflow_is_stripe_url "$compare_url" && compare_url=""
+    if [ -z "$buy_url" ] || _axonflow_is_stripe_url "$buy_url"; then
       buy_url="${compare_url:-https://getaxonflow.com/pricing/}"
     fi
     {
-      echo "[AxonFlow] ${wording}"
-      echo "[AxonFlow] Upgrade to $(axonflow_upgrade_plan_label "$upgrade_tier"): ${buy_url}"
-      if [ -n "$compare_url" ] && [ "$compare_url" != "$buy_url" ]; then
-        echo "[AxonFlow] Compare plans: ${compare_url}"
+      echo "[AxonFlow] $(_axonflow_limit_fact "$limit_type" "$limit" "$resets_at")"
+      if [ "$upgrade_tier" = "HostedStarter" ]; then
+        echo "[AxonFlow] Upgrade to Hosted Starter: ${buy_url}"
+        if [ -n "$compare_url" ] && [ "$compare_url" != "$buy_url" ]; then
+          echo "[AxonFlow] Compare plans: ${compare_url}"
+        fi
       fi
     } >&2
   fi

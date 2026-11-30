@@ -37,6 +37,8 @@ HELPER="${PLUGIN_DIR}/scripts/upgrade-prompt.sh"
 
 AGENT_URL="${AGENT_URL:-https://try.getaxonflow.com}"
 EXPECTED_WORDING="Hosted Starter replaces the daily limit"
+# The plugin prints its OWN statement of the limit, never the server's wording.
+EXPECTED_FACT="Daily governed-event limit reached on the Free tier"
 EXPECTED_BUY_URL="https://getaxonflow.com/pricing/"
 
 UTC_TS=$(date -u +%Y%m%dT%H%M%SZ)
@@ -264,8 +266,11 @@ if [ "$HELPER_RC" -ne 0 ]; then
   fail "axonflow_handle_envelope_response rc=$HELPER_RC (expected 0 — envelope detected)"
 fi
 
-if ! grep -qF "$EXPECTED_WORDING" "$HELPER_ERR"; then
-  fail "helper stderr missing locked wording '$EXPECTED_WORDING'"
+if grep -qF "$EXPECTED_WORDING" "$HELPER_ERR"; then
+  fail "helper stderr echoed the server's upsell wording '$EXPECTED_WORDING'"
+fi
+if ! grep -qF "$EXPECTED_FACT" "$HELPER_ERR"; then
+  fail "helper stderr missing the plugin's limit statement '$EXPECTED_FACT'"
   echo "--- helper_stderr.log ---"
   cat "$HELPER_ERR"
   echo "--- end ---"
@@ -322,7 +327,7 @@ HELPER_ERR2="$EVIDENCE/helper_stderr_run2.log"
   . "$HELPER"
   axonflow_handle_envelope_response "$TRIP_HTTP" "$ENVELOPE_BODY" "$ENVELOPE_HEADERS"
 ) >/dev/null 2>"$HELPER_ERR2"
-if grep -qF "$EXPECTED_WORDING" "$HELPER_ERR2"; then
+if grep -qF "$EXPECTED_FACT" "$HELPER_ERR2"; then
   fail "wording was re-emitted on second handler invocation — once-per-day stamp not honoured"
 fi
 

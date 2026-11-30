@@ -68,6 +68,9 @@ jobs:
           chmod +x tests/test-mcp-headers.sh
           ./tests/test-mcp-headers.sh
 
+      - name: Run /axonflow-login test (retired AXON- token refused, --self-hosted kept)
+        run: bash tests/test-login.sh
+
       - name: Run retired licence-token header test (no X-License-Token on the wire)
         run: |
           chmod +x tests/test-no-license-token-header.sh

@@ -21,6 +21,6 @@ Tier-throttled per the platform's window+limit for each plan:
 - Self-hosted Evaluation: last 14 days, max 100 rows per page
 - Self-hosted Enterprise: full retention, max 1000 rows per page
 
-Free callers exceeding the page cap will get the V1 upgrade envelope instead of decisions — render that to the user verbatim (it includes the upgrade URL and locked wording). Don't swallow it.
+Free callers exceeding the page cap will get the upgrade envelope instead of decisions — surface it, don't swallow it. If `upgrade.tier` is `HostedStarter`, render its wording and upgrade URL; otherwise (an older server's `Pro`) state the limit only. Never show a `buy.stripe.com` link.
 
 Present each row as a concise one-liner: `<timestamp> <decision> <policy_id> on <tool_signature>`.

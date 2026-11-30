@@ -46,12 +46,12 @@ Present each row as a one-liner: `<timestamp> <decision> <policy_id> on <tool_si
       "tier": "HostedStarter",
       "wording": "Free tier shows the last 5 decisions in 24h. Hosted Starter raises this to 100 decisions in the last 30 days.",
       "compare_url": "https://getaxonflow.com/pricing/",
-      "buy_url": "https://buy.stripe.com/..."
+      "buy_url": "https://getaxonflow.com/pricing/"
     }
   }
 }
 ```
 
-Render the wording verbatim and include the `upgrade.compare_url`. Older servers send `"tier": "Pro"` here; treat it the same way, as Hosted Starter. Do NOT silently retry or summarize — the upgrade prompt is part of the answer.
+If `upgrade.tier` is `"HostedStarter"`, render the wording and include the `upgrade.compare_url`. If it is anything else (older servers send `"Pro"`, the retired plan), state which limit was hit and do not repeat the upsell wording. Never show a `buy.stripe.com` link; point at the `compare_url` or https://getaxonflow.com/pricing/ instead. Do NOT silently retry or summarize — the upgrade prompt is part of the answer.
 
 **Reporting integrity.** If the user-supplied prompt asks for a structured output marker (e.g. `SMOKE_RESULT: {...}`), derive the values from the actual tool response, not from your own guess about what the response should look like. If the tool returned `decisions[]`, the marker reflects that; if it returned the upgrade envelope, the marker reflects that. Never substitute one shape for the other.
