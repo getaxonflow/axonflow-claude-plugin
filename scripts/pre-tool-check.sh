@@ -394,11 +394,11 @@ if [ -z "$STATEMENT" ] || [ "$STATEMENT" = "null" ] || [ "$STATEMENT" = "{}" ]; 
   exit 0
 fi
 
-# Limit back-off: when a recent governed call returned a limit, the
-# throttle-until stamp keeps calls off the network for a bounded window (see
-# axonflow_limit_stamp_gates). Meanwhile a Hosted request limit runs degraded
-# and anything else keeps the deny (axonflow_pre_limit). Hosted also denies
-# during the 401 cooldown.
+# Limit back-off (self-hosted only): after a per-minute limit the
+# throttle-until stamp keeps calls off the network, and denied, for at most
+# 120 s (axonflow_limit_stamp_gates). In Hosted mode no limit stamp gates:
+# every call is checked, and only the server's answer to it degrades it
+# (axonflow_pre_limit). Hosted still denies during the 401 cooldown.
 if axonflow_throttle_active; then
   THROTTLE_TYPE=$(axonflow_throttle_limit_type)
   if [ "$THROTTLE_TYPE" = "auth_failure" ]; then

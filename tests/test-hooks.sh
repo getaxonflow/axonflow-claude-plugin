@@ -679,25 +679,22 @@ for trig in LIMIT_ENVELOPE_RESULT RESULT_NO_ALLOWED HTTP_429_ENVELOPE HTTP_429_M
 done
 
 echo ""
-echo "--- PreToolUse: a per-minute stamp holds Hosted calls off the network; a daily one does not ---"
+echo "--- PreToolUse: Hosted stamps gate nothing; a self-hosted per-minute stamp denies without a request ---"
 if [ "${1:-}" = "--live" ]; then
     echo "  SKIP: mock-only trigger"
     ((PASS++)) || true
 else
     TMP_CAP=$(mktemp -d -t axonflow-capthr.XXXXXX)
     mkdir -p "$TMP_CAP/axonflow"
+    # BLOCKED is denied by the mock: its deny arriving proves the request was sent.
+    for st in "$(( $(date -u +%s) + 45 )) per_minute" "$(( $(date -u +%s) + 600 )) daily_quota"; do
+        echo "$st" > "$TMP_CAP/axonflow/throttle-until"
+        OUTPUT=$(hosted_hook "$PRE_HOOK" '{"tool_name":"Bash","tool_input":{"command":"BLOCKED echo hi"},"session_id":"s-thr"}' "$TMP_CAP")
+        assert_contains "Hosted: a ${st#* } stamp gates nothing (the mock's deny arrives)" "$OUTPUT" "Test policy violation"
+    done
     echo "$(( $(date -u +%s) + 45 )) per_minute" > "$TMP_CAP/axonflow/throttle-until"
-    # BLOCKED would be denied by the mock: an allow proves no request was sent.
-    OUTPUT=$(hosted_hook "$PRE_HOOK" '{"tool_name":"Bash","tool_input":{"command":"BLOCKED echo hi"},"session_id":"s-thr"}' "$TMP_CAP")
-    assert_eq "Exit code is 0" "0" "$?"
-    assert_not_contains "No deny while the per-minute stamp holds" "$OUTPUT" '"deny"'
-    assert_contains "First call of the session carries the full warning" "$OUTPUT" "per-minute request limit was reached"
-    OUTPUT2=$(hosted_hook "$PRE_HOOK" '{"tool_name":"Bash","tool_input":{"command":"BLOCKED echo hi"},"session_id":"s-thr"}' "$TMP_CAP")
-    assert_empty "Second call of the session is silent" "$OUTPUT2"
-    # A day-long stamp gates nothing: the check runs and the mock's deny arrives.
-    echo "$(( $(date -u +%s) + 600 )) daily_quota" > "$TMP_CAP/axonflow/throttle-until"
-    OUTPUT3=$(hosted_hook "$PRE_HOOK" '{"tool_name":"Bash","tool_input":{"command":"BLOCKED echo hi"},"session_id":"s-thr"}' "$TMP_CAP")
-    assert_contains "A day-long stamp gates nothing (the mock's deny arrives)" "$OUTPUT3" "Test policy violation"
+    OUTPUT=$(echo '{"tool_name":"Bash","tool_input":{"command":"ALLOWED echo hi"}}' | XDG_CACHE_HOME="$TMP_CAP" AXONFLOW_CONFIG_DIR="$TMP_CAP/config" "$PRE_HOOK" 2>/dev/null)
+    assert_contains "Self-hosted: a fresh per-minute stamp denies without a request" "$OUTPUT" "per-minute request limit"
     rm -rf "$TMP_CAP"
 fi
 
@@ -788,7 +785,7 @@ else
 fi
 
 echo ""
-echo "--- PostToolUse: a per-minute stamp: Hosted silent, self-hosted alerts, no network ---"
+echo "--- PostToolUse: a per-minute stamp: self-hosted alerts without a request; Hosted checks as usual ---"
 if [ "${1:-}" = "--live" ]; then
     echo "  SKIP: mock-only trigger"
     ((PASS++)) || true
@@ -801,7 +798,7 @@ else
     assert_contains "Self-hosted: the per-minute stamp answers with the alert" "$OUTPUT" "GOVERNANCE ALERT"
     OUTPUT=$(hosted_hook "$POST_HOOK" '{"tool_name":"Bash","tool_input":{"command":"cat data"},"tool_response":{"stdout":"some output","exitCode":0}}' "$TMP_CAP")
     assert_eq "Exit code is 0" "0" "$?"
-    assert_empty "Hosted: no alert while the per-minute stamp holds" "$OUTPUT"
+    assert_empty "Hosted: the stamp gates nothing (the mock answers this output clean)" "$OUTPUT"
     rm -rf "$TMP_CAP"
 fi
 rm -rf "$HOSTED_SHIM"

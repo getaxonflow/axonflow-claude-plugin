@@ -91,8 +91,9 @@ axonflow_post_limit() {
   axonflow_post_alert "GOVERNANCE ALERT: AxonFlow could not check this tool output (an AxonFlow usage limit was reached: ${1:-unknown}). Do not use or reference the output in your response until it can be checked."
 }
 
-# While a limit stamp holds, send nothing (so nothing more is metered). The
-# 401 pause stays silent. A stamp past its bounded window gates nothing.
+# While a self-hosted per-minute stamp holds, send nothing and alert (see
+# axonflow_limit_stamp_gates; no stamp gates in Hosted mode). The 401 pause
+# stays silent.
 if axonflow_throttle_active; then
   if [ "$(axonflow_throttle_limit_type)" = "auth_failure" ]; then
     exit 0

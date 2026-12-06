@@ -156,54 +156,45 @@ link_file() {
 }
 mkdir -p "$T/bin"; printf '#!/bin/sh\necho called >> "%s/curl.calls"\nexit 7\n' "$T" > "$T/bin/curl"; chmod +x "$T/bin/curl"
 
-echo "--- limits: a Hosted request limit degrades; self-hosted keeps the deny ---"
+echo "--- limits: in Hosted mode a stamp gates nothing; self-hosted keeps the deny ---"
+# A fresh, plausible per-minute stamp, as a real back-off or a forger writes it.
 fresh; link_file; stamp per_minute; rm -f "$T/curl.calls"
 o=$(run_env "$PRE" "$(bash_json 'ls' s-l1)" PATH="$T/bin:$PATH")
-[ -z "$(decision "$o")" ] && case "$(echo "$o" | jq -r '.systemMessage // empty')" in *"governance is OFF until about"*) true ;; *) false ;; esac \
-  && pass "Hosted + fresh per-minute stamp: allowed with the warning" || fail "Hosted per-minute: $o"
-[ ! -f "$T/curl.calls" ] && pass "nothing sent while the per-minute stamp holds" || fail "curl called under a fresh per-minute stamp"
+[ "$(wc -l <"$T/curl.calls" 2>/dev/null | tr -d ' ')" = 1 ] && pass "Hosted + fresh per-minute stamp: the pre hook still makes the network check (1 call)" || fail "Hosted pre hook gated by a stamp: $o"
+case "$(echo "$o" | jq -r '.hookSpecificOutput.permissionDecisionReason // empty')" in *"could not be reached"*) pass "Hosted: the answer comes from that check, not the stamp" ;; *) fail "Hosted answer: $o" ;; esac
+rm -f "$T/curl.calls"
 o=$(run_env "$POST" "$post_json" PATH="$T/bin:$PATH")
-[ -z "$o" ] && [ ! -f "$T/curl.calls" ] && pass "Hosted post hook: silent and sends nothing" || fail "Hosted post: $o"
+[ -f "$T/curl.calls" ] && pass "Hosted + fresh per-minute stamp: the post hook still makes the network check" || fail "Hosted post hook gated by a stamp: $o"
 fresh; stamp per_minute
 o=$(run_env "$PRE" "$(bash_json 'ls')" "${SH_ENV[@]}")
 [ "$(decision "$o")" = deny ] && pass "self-hosted + per-minute stamp: still a deny" || fail "self-hosted limit did not deny: $o"
 o=$(run_env "$POST" "$post_json" "${SH_ENV[@]}")
 case "$o" in *"GOVERNANCE ALERT"*"usage limit"*) pass "self-hosted post hook: still the alert" ;; *) fail "self-hosted post: $o" ;; esac
 
-echo "--- limits: a forged or stale stamp is bounded ---"
-fresh; link_file; stamp per_minute 45 200; rm -f "$T/curl.calls"
-run_env "$PRE" "$(bash_json 'ls')" PATH="$T/bin:$PATH" >/dev/null
-[ -f "$T/curl.calls" ] && pass "a per-minute stamp written over 120 s ago re-probes, whatever its deadline" || fail "old per-minute stamp still gates"
-fresh; link_file; stamp per_minute 9999999999 200; rm -f "$T/curl.calls"
-o=$(run_env "$PRE" "$(bash_json 'ls')" PATH="$T/bin:$PATH")
-[ -f "$T/curl.calls" ] && pass "a hand-written per-minute stamp older than 120 s re-probes (Hosted)" || fail "forged stamp still gates: $o"
-fresh; stamp per_minute 9999999999 200
+echo "--- limits: the self-hosted gate is bounded ---"
+# Self-hosted on a closed port: a gated call is a limit deny with no request;
+# an ungated one makes the check, fails to connect and falls open (no output).
+sh_gated() { # <stamp args...>: prints "gated" or "checked"
+  fresh; stamp "$@"
+  local o; o=$(run_env "$PRE" "$(bash_json 'ls')" "${SH_ENV[@]}")
+  case "$(decision "$o")" in deny) echo gated ;; "") echo checked ;; *) echo "other: $o" ;; esac
+}
+[ "$(sh_gated per_minute 45 0)" = gated ] && pass "control: a fresh, plausible per-minute stamp gates" || fail "control did not gate"
+[ "$(sh_gated rate_limited 45 0)" = gated ] && pass "a fresh rate_limited stamp gates" || fail "rate_limited did not gate"
+[ "$(sh_gated per_minute 45 200)" = checked ] && pass "a per-minute stamp written over 120 s ago gates nothing" || fail "old per-minute stamp still gates"
+[ "$(sh_gated per_minute 9999999999 0)" = checked ] && pass "a per-minute stamp whose deadline is over 120 s ahead gates nothing" || fail "far per-minute deadline gated"
+[ "$(sh_gated daily_quota 86400 0)" = checked ] && pass "a day-long stamp gates nothing" || fail "daily stamp gated"
+[ "$(sh_gated monthly_governed_events 300 0)" = checked ] && pass "a monthly stamp gates nothing" || fail "monthly stamp gated"
+[ "$(sh_gated feature_pro_only 45 0)" = checked ] && pass "a feature stamp gates nothing" || fail "feature stamp gated"
+fresh; stamp per_minute 45 0; touch -t 203001010000 "$T/h/.cache/axonflow/throttle-until"
 o=$(run_env "$PRE" "$(bash_json 'ls')" "${SH_ENV[@]}")
-case "$(echo "$o" | jq -r '.hookSpecificOutput.permissionDecisionReason // empty' 2>/dev/null)" in
-  *"limit"*) fail "self-hosted: a stale stamp still answered with the limit: $o" ;;
-  *) pass "self-hosted: a stale stamp no longer answers; the real check runs" ;;
-esac
-fresh; link_file; stamp daily_quota 86400 0; rm -f "$T/curl.calls"
-run_env "$PRE" "$(bash_json 'ls')" PATH="$T/bin:$PATH" >/dev/null
-[ -f "$T/curl.calls" ] && pass "a fresh day-long stamp gates nothing (the real check runs)" || fail "daily stamp gated"
-fresh; link_file; stamp per_minute 3600 0; rm -f "$T/curl.calls"
-run_env "$PRE" "$(bash_json 'ls')" PATH="$T/bin:$PATH" >/dev/null
-[ -f "$T/curl.calls" ] && pass "a fresh per-minute stamp whose deadline is over 120 s ahead gates nothing" || fail "far per-minute deadline gated"
-fresh; link_file; stamp monthly_governed_events 300 0; rm -f "$T/curl.calls"
-run_env "$PRE" "$(bash_json 'ls')" PATH="$T/bin:$PATH" >/dev/null
-[ -f "$T/curl.calls" ] && pass "a fresh monthly stamp gates nothing" || fail "monthly stamp gated"
+[ -z "$(decision "$o")" ] && pass "a stamp dated in the future gates nothing" || fail "future-dated stamp gated: $o"
 rt() { HOME="$T/h" bash -c '. "$1"; axonflow_limit_reset_text "$2" "$3"' _ "$PLUGIN_DIR/scripts/lib/degraded-mode.sh" "$1" "$2"; }
 now=$(date -u +%s)
 [ "$(rt per_minute $((now + 3600)))" = "the limit resets" ] && pass "a per-minute deadline over 120 s ahead is not worded" || fail "per-minute far deadline worded: $(rt per_minute $((now + 3600)))"
 case "$(rt per_minute $((now + 40)))" in "about "*" seconds from now") pass "a plausible per-minute deadline is worded" ;; *) fail "per-minute 40 s: $(rt per_minute $((now + 40)))" ;; esac
 [ "$(rt daily_quota 9999999999)" = "the limit resets" ] && pass "a deadline over 32 days ahead is not worded" || fail "far daily deadline worded"
 case "$(rt daily_quota $((now + 7200)))" in 20*Z) pass "a plausible day-long deadline is worded" ;; *) fail "daily 2 h: $(rt daily_quota $((now + 7200)))" ;; esac
-fresh; link_file; stamp feature_pro_only 45; rm -f "$T/curl.calls"
-run_env "$PRE" "$(bash_json 'ls')" PATH="$T/bin:$PATH" >/dev/null
-[ -f "$T/curl.calls" ] && pass "a feature stamp gates nothing" || fail "feature stamp gated"
-fresh; link_file; stamp per_minute 45 0; touch -t 203001010000 "$T/h/.cache/axonflow/throttle-until"; rm -f "$T/curl.calls"
-run_env "$PRE" "$(bash_json 'ls')" PATH="$T/bin:$PATH" >/dev/null
-[ -f "$T/curl.calls" ] && pass "a stamp dated in the future gates nothing" || fail "future-dated stamp gated"
 
 echo "--- Hosted 402 (no active plan) degrades; self-hosted 402 keeps the deny ---"
 mkdir -p "$T/bin402"

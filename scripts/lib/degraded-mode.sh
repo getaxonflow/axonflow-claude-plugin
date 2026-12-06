@@ -536,15 +536,18 @@ axonflow_throttle_deadline() {
 }
 
 # axonflow_limit_stamp_gates: 0 when the active (non-auth) throttle stamp
-# should keep this call off the network. Only a per-minute or plain rate limit
-# does, so a real per-minute back-off is not re-sent into the limiter, and only
-# for at most 120 s: from when the stamp was written AND before its own
-# deadline. Every other stamp (a day- or month-long limit, a feature or
-# object-count limit) gates nothing: each call makes the real check, and only
-# the server's answer to THAT call degrades or denies it. So a stamp written by
-# hand can hold calls off the network for two minutes at most.
+# should keep this call off the network.
+#   - In Hosted mode no stamp ever does: every call makes the real check, and
+#     only the server's answer to THAT call degrades it. The stamp only words
+#     the warning. (A stamp is a file the agent can write; rewritten every two
+#     minutes it would otherwise hold Hosted calls off the network for good.)
+#   - Self-hosted, a per-minute or plain rate limit does, so a real back-off is
+#     not re-sent into the limiter: for at most 120 s from when the stamp was
+#     written AND before its own deadline. A gated self-hosted call is denied,
+#     so a forged stamp only blocks its forger. Every other stamp gates nothing.
 axonflow_limit_stamp_gates() {
   local f="${_AXONFLOW_THROTTLE_FILE:-${XDG_CACHE_HOME:-$HOME/.cache}/axonflow/throttle-until}" type mtime now window deadline
+  [ "${AXONFLOW_MODE:-}" = "community-saas" ] && return 1
   type=$(awk 'NR==1 {print $2}' "$f" 2>/dev/null)
   case "$type" in
     per_minute|rate_limited) window=120 ;;
