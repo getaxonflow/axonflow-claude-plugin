@@ -186,6 +186,15 @@ Add this repo as a custom marketplace (recommended):
 /plugin install axonflow
 ```
 
+The same from a terminal. The marketplace registers as `axonflow`, so the plugin's id is `axonflow@axonflow`:
+
+```bash
+claude plugin marketplace add getaxonflow/axonflow-claude-plugin
+claude plugin install axonflow@axonflow
+```
+
+To move an existing install to the latest release, run `claude plugin marketplace update axonflow`, then `claude plugin update axonflow@axonflow`, and restart Claude Code. `claude plugin list` shows the installed version and whether it is enabled.
+
 Or load locally for testing:
 
 ```bash
@@ -208,7 +217,9 @@ export AXONFLOW_ENDPOINT=https://axonflow.your-company.com
 export AXONFLOW_AUTH=$(echo -n "your-client-id:your-client-secret" | base64)
 ```
 
-Every hook invocation logs a one-line canary on stderr confirming the active mode:
+Always set `AXONFLOW_ENDPOINT` together with `AXONFLOW_AUTH`. The hooks send a credential with no endpoint to `http://localhost:8080`, but the MCP connection's URL defaults to Hosted, so the MCP connection never sends that credential: its AxonFlow MCP tools connect only once `AXONFLOW_ENDPOINT` is set.
+
+The hooks log a one-line canary on stderr confirming the active mode, on the first call of each UTC day and whenever the endpoint or mode changes (`AXONFLOW_VERBOSE=1` logs it on every call):
 
 ```
 [AxonFlow] Connected to AxonFlow at http://localhost:8080 (mode=self-hosted)
@@ -264,7 +275,9 @@ To link this installation:
 
 1. Open [Hosted signup](https://portal.try.getaxonflow.com/hosted/start), verify your email, and complete account and plan setup.
 2. From this plugin's install directory, run `node scripts/hosted-link.mjs` (Node.js 18 or later). The command generates a secret locally, prints a short code, and asks you to approve that code in the signed-in browser. The browser never displays or receives the reusable secret. The approved credential is saved to `~/.config/axonflow/hosted-claude-code.json` with mode `0600`. An existing plugin link is left untouched unless you explicitly pass `--replace`; the legacy shared registration file is never overwritten.
-3. In the shell that launches Claude Code, run `source scripts/hosted-env.sh`, then restart Claude Code. Claude Code's MCP URL and headers read environment variables at launch; sourcing exports the linked endpoint and Basic credential without printing the secret. The hooks also read the protected file when no explicit environment configuration is present.
+3. Nothing else to set up. The hooks govern the next tool call with the linked credential. Restart Claude Code once so its AxonFlow MCP tools connect with it too: the MCP connection reads the same protected file for `https://try.getaxonflow.com`.
+
+   Only a link made with `--endpoint` to another Hosted endpoint needs one more step: run `source scripts/hosted-env.sh` in the shell that launches Claude Code, so the MCP connection uses that endpoint. The linked credential is never sent to an endpoint other than the one it was issued for.
 
 Existing `AXONFLOW_ENDPOINT` and `AXONFLOW_AUTH` settings take precedence. Existing protected `try-registration.json` credentials continue to load until their expiry; linking never silently replaces them.
 
