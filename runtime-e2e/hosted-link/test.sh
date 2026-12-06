@@ -47,6 +47,7 @@ observed_allow() {
 # shellcheck disable=SC2016
 env -u AXONFLOW_ENDPOINT -u AXONFLOW_AUTH -u AXONFLOW_MCP_AUTHORIZATION \
   HOME="$WORK/home" AXONFLOW_CONFIG_DIR="$AXONFLOW_CONFIG_DIR" AXONFLOW_TELEMETRY=off \
+  AXONFLOW_VERBOSE=1 \
   PATH="$WORK/bin:$PATH" AXONFLOW_E2E_REAL_CURL="$REAL_CURL" \
   AXONFLOW_E2E_AGENT_ORIGIN="$AXONFLOW_HOSTED_E2E_ENDPOINT" \
   AXONFLOW_E2E_DECISION_FILE="$WORK/hook.decision" \
@@ -69,7 +70,7 @@ fi
 
 # Prove the editor MCP setup uses the same linked endpoint and credential,
 # then obtain a second decision from the Agent MCP route.
-jq -e '.mcpServers.axonflow.url == "${AXONFLOW_ENDPOINT:-http://localhost:8080}/api/v1/mcp-server" and (.mcpServers.axonflow.headersHelper | contains("AXONFLOW_AUTH"))' "$ROOT/.mcp.json" >/dev/null
+jq -e '.mcpServers.axonflow.url == "${AXONFLOW_ENDPOINT:-https://try.getaxonflow.com}/api/v1/mcp-server" and (.mcpServers.axonflow.headersHelper | contains("AXONFLOW_AUTH"))' "$ROOT/.mcp.json" >/dev/null
 (
   unset AXONFLOW_ENDPOINT AXONFLOW_AUTH AXONFLOW_MCP_AUTHORIZATION AXONFLOW_CLIENT_HEADER
   export HOME="$WORK/home" AXONFLOW_CONFIG_DIR

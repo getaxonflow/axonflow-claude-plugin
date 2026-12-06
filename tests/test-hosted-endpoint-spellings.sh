@@ -33,7 +33,7 @@ probe() {
       "${offline_env[@]}" \
       AXONFLOW_ENDPOINT="$endpoint" AXONFLOW_CONFIG_DIR="$tmp/config" \
       XDG_CACHE_HOME="$tmp/cache" AXONFLOW_TELEMETRY=off \
-      AXONFLOW_PLUGIN_VERSION_CHECK=off PATH="$tmp/bin:$PATH" \
+      AXONFLOW_PLUGIN_VERSION_CHECK=off AXONFLOW_VERBOSE=1 PATH="$tmp/bin:$PATH" \
       "$hook_shell" "$root/scripts/pre-tool-check.sh" > "$tmp/stdout" 2> "$tmp/stderr"
   decision=$(jq -r '.hookSpecificOutput.permissionDecision // empty' "$tmp/stdout" 2>/dev/null || true)
   [ "$decision" = "$expected_decision" ] || { cat "$tmp/stdout" "$tmp/stderr" >&2; exit 1; }

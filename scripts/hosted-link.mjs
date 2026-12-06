@@ -86,7 +86,11 @@ async function main() {
       if (error?.code === 'EEXIST') throw new Error('Another link already saved a credential. Use --replace only if you intend to switch.');
       throw error;
     }
-    process.stdout.write(`Plugin linked. Credential saved to ${destination}. Source scripts/hosted-env.sh before launching Claude Code so its MCP connection uses the same credential.\n`);
+    if (endpoint === defaultAgent) {
+      process.stdout.write(`Plugin linked. Credential saved to ${destination}. AxonFlow governs Claude Code's tool calls from the next one; restart Claude Code to connect its AxonFlow MCP tools.\n`);
+    } else {
+      process.stdout.write(`Plugin linked. Credential saved to ${destination}. This link targets ${endpoint}: source scripts/hosted-env.sh before launching Claude Code so its hooks and MCP connection use that endpoint.\n`);
+    }
     return;
   }
   throw new Error('Link code expired. Run the command again.');

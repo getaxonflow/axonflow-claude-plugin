@@ -43,8 +43,25 @@ AXONFLOW_MCP_AUTHORIZATION=existing bash -c 'source "$1" >/dev/null 2>&1 && exit
 
 # A plugin link takes precedence only for this plugin. The old shared file
 # stays usable when no plugin-specific link exists.
+# The MCP side reads the linked credential itself for the default Hosted
+# origin (no hosted-env.sh step), and never for another endpoint.
+linked_basic="Basic $(printf '%s:%s' "$(jq -r .tenant_id "$file")" "$(jq -r .secret "$file")" | base64 | tr -d '\n')"
 headers=$(bash "$PLUGIN_DIR/scripts/mcp-auth-headers.sh" 2>/dev/null)
+test "$(printf '%s' "$headers" | jq -r '.Authorization // empty')" = "$linked_basic"
+inline=$(sh -c "$(jq -r '.mcpServers.axonflow.headersHelper' "$PLUGIN_DIR/.mcp.json")")
+test "$(printf '%s' "$inline" | jq -r '.Authorization // empty')" = "$linked_basic"
+headers=$(AXONFLOW_ENDPOINT=https://try-staging.getaxonflow.com bash "$PLUGIN_DIR/scripts/mcp-auth-headers.sh" 2>/dev/null)
 printf '%s' "$headers" | jq -e 'has("Authorization") | not' >/dev/null
+inline=$(AXONFLOW_ENDPOINT=https://try-staging.getaxonflow.com sh -c "$(jq -r '.mcpServers.axonflow.headersHelper' "$PLUGIN_DIR/.mcp.json")")
+printf '%s' "$inline" | jq -e 'has("Authorization") | not' >/dev/null
+inline=$(AXONFLOW_ENDPOINT=http://localhost:8080 sh -c "$(jq -r '.mcpServers.axonflow.headersHelper' "$PLUGIN_DIR/.mcp.json")")
+printf '%s' "$inline" | jq -e 'has("Authorization") | not' >/dev/null
+test "$(jq -r '.mcpServers.axonflow.url' "$PLUGIN_DIR/.mcp.json")" = '${AXONFLOW_ENDPOINT:-https://try.getaxonflow.com}/api/v1/mcp-server'
+rg -q 'restart Claude Code to connect its AxonFlow MCP tools' "$TEST_HOME/link.out"
+if rg -q 'hosted-env.sh' "$TEST_HOME/link.out"; then
+  echo 'FAIL: a default-endpoint link still asks for a manual hosted-env.sh step' >&2
+  exit 1
+fi
 legacy="$HOME/.config/axonflow/try-registration.json"
 printf '%s' '{"tenant_id":"cs_legacy","secret":"legacy-secret","expires_at":"2099-01-01T00:00:00Z"}' > "$legacy"
 chmod 0600 "$legacy"

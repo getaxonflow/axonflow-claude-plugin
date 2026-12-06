@@ -16,9 +16,12 @@
 # Resolution order (ADR-048):
 #   1. AXONFLOW_AUTH already exported by the user → use it (self-hosted /
 #      enterprise / explicit credential).
-#   2. No explicit AXONFLOW_AUTH and no AXONFLOW_ENDPOINT → load an
-#      existing protected legacy Hosted credential. A plugin-specific link
-#      needs hosted-env.sh so MCP and hooks share the same endpoint and auth.
+#   2. No explicit AXONFLOW_AUTH, and the MCP URL is the default Hosted
+#      origin (AXONFLOW_ENDPOINT unset or https://try.getaxonflow.com) → load
+#      this plugin's linked credential (hosted-claude-code.json, which must
+#      name that same endpoint), else the legacy shared registration. A link to
+#      any other endpoint still needs hosted-env.sh, so the credential never
+#      reaches a URL it was not issued for.
 #   3. No credential → emit no Authorization header. The user must complete
 #      verified signup and device linking before using Hosted governance.
 
@@ -38,9 +41,14 @@ if [ -z "${AXONFLOW_MODE:-}" ]; then
 fi
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
-# This reference helper does not set the MCP endpoint from a linked file.
-# Load linked auth only when hosted-env.sh exported the matching endpoint.
-export AXONFLOW_MCP_HEADERS_HELPER=1
+# .mcp.json's URL defaults to the Hosted origin, so the linked credential is
+# loaded for it (community-saas-bootstrap.sh still checks the file's endpoint).
+# For any other endpoint the linked file is skipped here: hosted-env.sh
+# exports the matching endpoint and credential together.
+case "${AXONFLOW_ENDPOINT%/}" in
+  ""|https://try.getaxonflow.com) ;;
+  *) export AXONFLOW_MCP_HEADERS_HELPER=1 ;;
+esac
 # shellcheck disable=SC1091
 . "${SCRIPT_DIR}/community-saas-bootstrap.sh"
 
