@@ -16,8 +16,12 @@ printf '%s\n' '{"tool_name":"Bash","tool_input":{"command":"echo hi"}}' | bash "
 # A cold (unlinked) install runs degraded: no deny, and the warning names the
 # Portal and the exact link command (operator ruling 2026-12-06).
 jq -e '(.hookSpecificOutput.permissionDecision // "") != "deny" and (.systemMessage | contains("https://portal.try.getaxonflow.com/hosted/start") and contains("hosted-link.mjs"))' "$TEST_HOME/cold.out" >/dev/null
-env PATH=/nonexistent HOME="$TEST_HOME" /bin/bash "$PLUGIN_DIR/scripts/pre-tool-check.sh" </dev/null >"$TEST_HOME/no-deps.out" 2>"$TEST_HOME/no-deps.err"
+mkdir -p "$PLUGIN_DIR/tests/.run"
+NODEPS=$(mktemp -d "$PLUGIN_DIR/tests/.run/nodeps.XXXXXX")
+: > "$NODEPS/.path-only"   # the hooks then see only this empty directory (scripts/lib/hook-env.sh)
+env PATH="$NODEPS" HOME="$TEST_HOME" /bin/bash "$PLUGIN_DIR/scripts/pre-tool-check.sh" </dev/null >"$TEST_HOME/no-deps.out" 2>"$TEST_HOME/no-deps.err"
 jq -e '.hookSpecificOutput.permissionDecision == "deny" and (.hookSpecificOutput.permissionDecisionReason | contains("install jq and curl"))' "$TEST_HOME/no-deps.out" >/dev/null
+rm -rf -- "$NODEPS"
 
 export AXONFLOW_LINK_HARNESS=1
 export AXONFLOW_LINK_FETCH_LOG="$TEST_HOME/fetch.log"
@@ -60,6 +64,9 @@ inline=$(AXONFLOW_ENDPOINT=http://localhost:8080 sh -c "$(jq -r '.mcpServers.axo
 printf '%s' "$inline" | jq -e 'has("Authorization") | not' >/dev/null
 test "$(jq -r '.mcpServers.axonflow.url' "$PLUGIN_DIR/.mcp.json")" = '${AXONFLOW_ENDPOINT:-https://try.getaxonflow.com}/api/v1/mcp-server'
 grep -qF 'restart Claude Code to connect its AxonFlow MCP tools' "$TEST_HOME/link.out"
+# The link marks the install (scripts/lib/degraded-mode.sh install-linked).
+test -f "$HOME/.config/axonflow/install-linked"
+test -f "$HOME/.cache/axonflow/install-linked"
 if grep -qF 'hosted-env.sh' "$TEST_HOME/link.out"; then
   echo 'FAIL: a default-endpoint link still asks for a manual hosted-env.sh step' >&2
   exit 1

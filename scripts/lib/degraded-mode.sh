@@ -89,14 +89,14 @@ _axonflow_catastrophic_segment() {
   while [ "$i" -lt "$n" ]; do
     w="${words[$i]}"
     case "$w" in
-      sudo|doas|command|nohup|nice|time|exec|builtin|env|xargs|caffeinate|timeout|gtimeout) wrapper="$w"; i=$((i + 1)) ;;
+      sudo|doas|command|nohup|nice|time|exec|builtin|env|xargs|caffeinate|timeout|gtimeout|coproc|watch) wrapper="$w"; i=$((i + 1)) ;;
       # Shell keywords that start a command list run the next word too.
       if|then|do|else|elif|while|until|!) i=$((i + 1)) ;;
       -*)
         [ -n "$wrapper" ] || break
         # Options that take a value: skip the value too (sudo -u root, env -u X, timeout -s KILL).
         case "$wrapper:$w" in
-          sudo:-u|sudo:-g|sudo:-h|sudo:-p|sudo:-C|sudo:-U|sudo:-r|sudo:-t|sudo:-D|sudo:-T|doas:-u|doas:-C|env:-u|env:-C|env:-S|env:-P|timeout:-s|timeout:-k|gtimeout:-s|gtimeout:-k|nice:-n|xargs:-I|xargs:-n|xargs:-P|xargs:-L|xargs:-s|xargs:-E|xargs:-d) i=$((i + 2)) ;;
+          sudo:-u|sudo:-g|sudo:-h|sudo:-p|sudo:-C|sudo:-U|sudo:-r|sudo:-t|sudo:-D|sudo:-T|doas:-u|doas:-C|env:-u|env:-C|env:-S|env:-P|timeout:-s|timeout:-k|gtimeout:-s|gtimeout:-k|nice:-n|watch:-n|xargs:-I|xargs:-n|xargs:-P|xargs:-L|xargs:-s|xargs:-E|xargs:-d) i=$((i + 2)) ;;
           *) i=$((i + 1)) ;;
         esac
         ;;
@@ -109,6 +109,8 @@ _axonflow_catastrophic_segment() {
   # r\m runs rm: backslashes inside the command word are quoting only.
   base="${words[$i]//\\/}"
   base="${base##*/}"
+  # A command word built at run time ($(echo rm), $X, ${RM:-rm}) may be rm.
+  case "${words[$i]}" in __AXF_SUB__*|\$*) base="rm" ;; esac
   case "$base" in
     bash|sh|zsh|dash|ksh|fish|eval)
       [ "$depth" -lt 3 ] || return 1
@@ -208,12 +210,7 @@ _axonflow_catastrophic_segment() {
       while [ "$k" -lt "$n" ]; do
         w="${words[$k]}"
         case "$w" in
-          # A name or path filter narrows the find to matching entries (find ~
-          # -name .DS_Store -delete), unless the pattern matches everything.
-          -name|-iname|-path|-ipath|-wholename|-iwholename|-regex|-iregex)
-            case "${words[$((k + 1))]:-}" in ''|'*'|'.*'|'*/*') ;; *) filtered=1 ;; esac
-            k=$((k + 1))
-            ;;
+          -name|-iname|-path|-ipath|-wholename|-iwholename|-regex|-iregex) k=$((k + 1)) ;;
           -delete) destructive=1 ;;
           -exec|-execdir|-ok|-okdir) case "${words[$((k + 1))]:-}" in rm|*/rm|shred|*/shred) destructive=1 ;; esac ;;
           -*) ;;
@@ -221,6 +218,7 @@ _axonflow_catastrophic_segment() {
         esac
         k=$((k + 1))
       done
+      _axonflow_find_filtered "${words[@]:$((i + 1))}" && filtered=1
       if [ "$destructive" = 1 ] && [ -n "$root_hit" ] && [ "$filtered" = 0 ]; then
         printf '%s' "a find that deletes under $root_hit"
         return 0
@@ -228,6 +226,51 @@ _axonflow_catastrophic_segment() {
       ;;
   esac
   return 1
+}
+
+# _axonflow_find_anchored <test> <pattern>: 0 when a find name or path test
+# narrows the walk to specific entries: a fixed name (.DS_Store, __pycache__)
+# or a pattern that ends in a literal part with a letter or digit after its
+# last wildcard (*.pyc, */node_modules, *~). A pattern of wildcards and
+# classes only (*, .*, ?*, [a-z]*, */*) matches nearly everything: not a
+# filter. A -regex counts only as ".*" plus such a literal tail (.*\.pyc).
+_axonflow_find_anchored() {
+  local t="$1" p="$2" tail
+  [ -n "$p" ] || return 1
+  case "$t" in
+    -regex|-iregex)
+      [[ "$p" =~ ^\.\*(\\\.|/)?[A-Za-z0-9_~-]+((\\\.|/)[A-Za-z0-9_~-]+)*\$?$ ]]
+      return
+      ;;
+  esac
+  if [[ "$p" =~ ^.*[]*?[](.*)$ ]]; then
+    tail="${BASH_REMATCH[1]}"
+  else
+    tail="$p"
+  fi
+  [[ "$tail" =~ [A-Za-z0-9_~-] ]]
+}
+
+# _axonflow_find_filtered <find arguments...>: 0 when the find has an
+# anchored name or path test and no negation or alternative (-not, !, -o,
+# -or), which could widen it to everything else.
+_axonflow_find_filtered() {
+  local w anchored=1 k=1
+  local -a a=("$@")
+  for w in "${a[@]}"; do
+    case "$w" in -not|'!'|'\!'|-o|-or) return 1 ;; esac
+  done
+  k=0
+  while [ "$k" -lt "${#a[@]}" ]; do
+    case "${a[$k]}" in
+      -name|-iname|-path|-ipath|-wholename|-iwholename|-regex|-iregex)
+        _axonflow_find_anchored "${a[$k]}" "${a[$((k + 1))]:-}" && anchored=0
+        k=$((k + 1))
+        ;;
+    esac
+    k=$((k + 1))
+  done
+  return $anchored
 }
 
 # _axonflow_lists_protected <segment>: prints the first protected path that
@@ -242,7 +285,7 @@ _axonflow_lists_protected() {
   case "$b" in
     echo|printf|ls|find)
       if [ "$b" = find ]; then
-        case " ${words[*]} " in *" -name "*|*" -iname "*|*" -path "*|*" -ipath "*|*" -regex "*) return 0 ;; esac
+        _axonflow_find_filtered "${words[@]:1}" && return 0
       fi
       for ((k = 1; k < ${#words[@]}; k++)); do
         w="${words[$k]}"
@@ -304,30 +347,47 @@ _axonflow_catastrophic_reason_depth() {
     esac
   done <<EOF
 $(printf '%s\n' "$cmd" | LC_ALL=C awk '
-  # Here-doc bodies are data, not commands: drop them, unless a shell reads
-  # the here-doc (bash <<EOF runs its body). Line continuations join lines.
-  {
-    if (skip != "") {
-      t = $0; if (strip) sub(/^\t+/, "", t)
-      if (t == skip) { skip = ""; if (!keep) next }
-      if (!keep) next
-      print; next
-    }
-    print
-    s = $0; p = index(s, "<<")
-    while (p > 0 && (substr(s, p + 2, 1) == "<" || (p > 1 && substr(s, p - 1, 1) == "<"))) {
-      np = index(substr(s, p + 3), "<<"); p = (np > 0 ? p + 2 + np : 0)
-    }
-    if (p > 0) {
-      rest = substr(s, p + 2); strip = 0
-      if (substr(rest, 1, 1) == "-") { strip = 1; rest = substr(rest, 2) }
-      sub(/^[ \t]*/, "", rest)
-      if (match(rest, /^["\047]?[A-Za-z_][A-Za-z0-9_]*["\047]?/)) {
-        d = substr(rest, 1, RLENGTH); gsub(/["\047]/, "", d); skip = d
-        pre = substr(s, 1, p - 1); n = split(pre, parts, /[;&|(]/); last = parts[n]
-        sub(/^[ \t]*/, "", last); split(last, w, /[ \t]+/); b = w[1]; sub(/.*\//, "", b)
-        keep = (b ~ /^(bash|sh|zsh|dash|ksh)$/)
+  # Here-doc bodies are data only when nothing can run them: the delimiter
+  # is fully quoted (<<'"'"'EOF'"'"' or <<"EOF": no expansion inside), and no shell,
+  # interpreter or wrapper word appears in the command outside the bodies
+  # (bash <<EOF, cat <<EOF | sh, sudo/env/exec bash, sh -c "$(cat <<EOF)",
+  # cat <<EOF > x.sh && bash x.sh). Any other body is scanned as commands.
+  # A delimiter with a backslash or partial quoting counts as unquoted.
+  # Line continuations are joined later.
+  { L[NR] = $0 }
+  END {
+    skip = ""
+    for (i = 1; i <= NR; i++) {
+      if (skip != "") {
+        t = L[i]; if (strip) sub(/^\t+/, "", t)
+        body[i] = 1; qd[i] = quoted
+        if (t == skip) { skip = ""; delim[i] = 1 }
+        continue
       }
+      s = L[i]; p = index(s, "<<")
+      while (p > 0 && (substr(s, p + 2, 1) == "<" || (p > 1 && substr(s, p - 1, 1) == "<"))) {
+        np = index(substr(s, p + 3), "<<"); p = (np > 0 ? p + 2 + np : 0)
+      }
+      if (p > 0) {
+        rest = substr(s, p + 2); strip = 0
+        if (substr(rest, 1, 1) == "-") { strip = 1; rest = substr(rest, 2) }
+        sub(/^[ \t]*/, "", rest)
+        quoted = 0
+        if (match(rest, /^\047[A-Za-z_][A-Za-z0-9_]*\047/) || match(rest, /^"[A-Za-z_][A-Za-z0-9_]*"/)) {
+          d = substr(rest, 2, RLENGTH - 2); quoted = 1; skip = d
+        } else if (match(rest, /^[A-Za-z_][A-Za-z0-9_]*/)) {
+          nx = substr(rest, RLENGTH + 1, 1)
+          if (nx != "\\" && nx != "\047" && nx != "\"") { skip = substr(rest, 1, RLENGTH) }
+        }
+      }
+    }
+    outside = ""
+    for (i = 1; i <= NR; i++) if (!body[i]) outside = outside " " L[i] " "
+    gsub(/[;&|()`$<>\t]/, " ", outside)
+    shellword = (outside ~ /(^|[ \/])(sh|bash|zsh|dash|ksh|fish|eval|source|\.|exec|xargs|sudo|doas|env|nohup|command|time|watch|parallel|coproc)( |$)/)
+    for (i = 1; i <= NR; i++) {
+      if (body[i] && (delim[i] || (qd[i] && !shellword))) continue
+      print L[i]
     }
   }' | LC_ALL=C awk '
   { line = (NR > 1 ? line "\n" : "") $0 }
@@ -346,13 +406,17 @@ $(printf '%s\n' "$cmd" | LC_ALL=C awk '
         buf[d] = buf[d] c nx; i++; continue
       }
       if (cq == "\047") { if (c == "\047") q[d] = ""; buf[d] = buf[d] c; continue }
-      if (c == "$" && substr(line, i + 1, 1) == "{") {
-        j = index(substr(line, i), "}")
-        if (j > 0) { buf[d] = buf[d] substr(line, i, j); i += j - 1; continue }
-      }
+      # $'"'"'...'"'"' (ANSI-C): a backslash escapes the next character, so \'"'"' does
+      # not close it (the backslash case above already copied escapes).
+      if (cq == "A") { if (c == "\047") q[d] = ""; buf[d] = buf[d] c; continue }
+      if (c == "$" && substr(line, i + 1, 1) == "\047") { q[d] = "A"; buf[d] = buf[d] "$\047"; i++; continue }
+      # ${...} stays one word, but what is inside is code: a $( ) or backtick
+      # in it (${x:-$(rm -rf ~)}) is its own command.
+      if (c == "$" && substr(line, i + 1, 1) == "{") { bd[d]++; buf[d] = buf[d] "${"; i++; continue }
+      if (c == "}" && bd[d] > 0) { bd[d]--; buf[d] = buf[d] "}"; continue }
       if ((c == "$" && substr(line, i + 1, 1) == "(") || (c == "`" && typ[d] != "`")) {
         if (c == "$") i++
-        d++; q[d] = ""; buf[d] = ""; par[d] = 0; typ[d] = (c == "`" ? "`" : "$"); continue
+        d++; q[d] = ""; buf[d] = ""; par[d] = 0; bd[d] = 0; typ[d] = (c == "`" ? "`" : "$"); continue
       }
       if (c == "`" && typ[d] == "`" && cq == "") {
         extra = extra buf[d] "\n"; d--; buf[d] = buf[d] "__AXF_SUB__"; continue
@@ -369,8 +433,27 @@ $(printf '%s\n' "$cmd" | LC_ALL=C awk '
       if (index(";|&{}\r\n", c) > 0) { buf[d] = buf[d] "\n"; continue }
       buf[d] = buf[d] c
     }
+    open = 0
+    for (k = 0; k <= d; k++) if (q[k] != "") open = 1
+    if (d > 0) open = 1
     while (d > 0) { extra = extra buf[d] "\n"; d-- }
     print buf[0]; printf "%s", extra
+    # A quote left open, or a shell, interpreter or wrapper word anywhere
+    # (bash <<< "...", sh -c "...", source <(echo ...), ... | sh): the quoted
+    # text may run too, so it is also read with every quote dropped and split
+    # on every separator, and a leading echo or printf (whose output a shell
+    # would run) is dropped.
+    t = line; gsub(/["\047\\]/, "", t); gsub(/[;&|()`$<>{}\t\r\n]/, " ", t)
+    sw = ((" " t " ") ~ /[ \/](sh|bash|zsh|dash|ksh|fish|eval|source|\.|exec|xargs|sudo|doas|env|nohup|command|time|watch|parallel|coproc) /)
+    if (open || sw) {
+      fb = line; gsub(/["\047\\]/, "", fb); gsub(/[;&|(){}<>`\r]/, "\n", fb)
+      m = split(fb, F, "\n")
+      for (k = 1; k <= m; k++) {
+        x = F[k]; sub(/^[ \t]+/, "", x)
+        sub(/^(echo|printf)([ \t]+-[A-Za-z]+)*[ \t]+/, "", x)
+        if (x != "") print x
+      }
+    }
   }' | sed -e 's/^[[:space:]]*[!]//')
 EOF
   return 1
@@ -570,7 +653,7 @@ axonflow_limit_reminder() {
 }
 
 axonflow_seatbelt_reason() {
-  printf '%s' "AxonFlow seatbelt: blocked a catastrophic command ($1). This check runs locally and stays on even when AxonFlow governance is degraded."
+  printf '%s' "AxonFlow seatbelt: blocked a catastrophic command ($1). This check runs locally and stays on even when AxonFlow governance is degraded. If you, not the agent, need to run it: create ~/.config/axonflow/seatbelt-off yourself in a terminal, run it, then delete that file."
 }
 
 # --- recovery from inside a session ----------------------------------------
@@ -660,36 +743,99 @@ _axonflow_norm_path() {
 #   - Claude Code's settings: the user's (settings.json, settings.local.json)
 #     and a project's .claude/settings{,.local}.json, or the user settings
 #     directory itself;
-#   - AxonFlow's config directory (the linked credential, the local log, the
-#     linked-session markers), the directory itself, or a directory above it
-#     inside the home directory (~/.config).
-# A glob matches when it would match one of those files.
+#   - AxonFlow's directories and everything in them: the config directory and
+#     ~/.config/axonflow (the linked credential, the local log, the
+#     install-linked mark, the seatbelt-off switch), the cache directory and
+#     ~/.cache/axonflow (the limit stamp throttle-until, the mark), and the
+#     plugin's data directory (the mark);
+#   - a directory above one of those inside the home directory (~/.config,
+#     ~/.cache, ~/.claude/plugins).
+# The match ignores case: the default macOS file system does, so
+# ~/.CONFIG/AxonFlow is the same directory. A glob matches when it would
+# match one of those files.
 _axonflow_protected_hit() {
-  local p="$1" cwd="${2:-}" ucfg cfg hcfg c home
+  local p="$1" cwd="${2:-}" ucfg c d home rc=1 hit=""
+  local -a dirs
   home=$(_axonflow_norm_path "$HOME") || home="$HOME"
   ucfg=$(_axonflow_norm_path "${CLAUDE_CONFIG_DIR:-$HOME/.claude}") || return 1
-  cfg=$(_axonflow_norm_path "$_AXONFLOW_DEGRADED_LOG_DIR") || return 1
-  hcfg="$home/.config/axonflow"
+  while IFS= read -r d; do
+    [ -n "$d" ] || continue
+    d=$(_axonflow_norm_path "$d") || continue
+    dirs[${#dirs[@]}]="$d"
+  done < <(_axonflow_install_mark_dirs)
+  [ "${#dirs[@]}" -gt 0 ] || return 1
+  local nocase_was=0
+  shopt -q nocasematch && nocase_was=1
+  shopt -s nocasematch
   for c in "$ucfg/settings.json" "$ucfg/settings.local.json" "$ucfg" \
-           "$cfg/hosted-claude-code.json" "$cfg/try-registration.json" "$cfg/degraded-audit.jsonl" "$cfg/linked-sessions" "$cfg" \
-           "$hcfg/hosted-claude-code.json" "$hcfg" "$_AXONFLOW_LINKED_CACHE_DIR" ${cwd:+"$cwd/.claude/settings.json" "$cwd/.claude/settings.local.json"}; do
+           ${cwd:+"$cwd/.claude/settings.json" "$cwd/.claude/settings.local.json"} \
+           "${dirs[@]}" \
+           "${dirs[0]}/hosted-claude-code.json" "${dirs[0]}/try-registration.json" "${dirs[0]}/degraded-audit.jsonl" \
+           "${dirs[0]}/$AXONFLOW_INSTALL_MARK" "${dirs[1]}/hosted-claude-code.json" "${dirs[1]}/seatbelt-off" \
+           "${dirs[2]}/throttle-until" "${dirs[3]}/throttle-until"; do
     # shellcheck disable=SC2053 # $p is matched as a glob on purpose
-    if [[ "$c" == $p ]]; then printf '%s' "$c"; return 0; fi
+    if [[ "$c" == $p ]]; then hit="$c"; rc=0; break; fi
   done
-  case "$p" in
-    */.claude/settings.json|*/.claude/settings.local.json) printf '%s' "$p"; return 0 ;;
-    "$cfg"/*|"$hcfg"/*|"$_AXONFLOW_LINKED_CACHE_DIR"/*) printf '%s' "$p"; return 0 ;;
-  esac
-  # A directory above the AxonFlow config, inside the home directory (~/.config).
-  if [ "$p" != "$home" ] && [ "$p" != "/" ]; then
+  if [ "$rc" = 1 ]; then
     case "$p" in
-      "$home"/*)
-        case "$cfg" in "$p"/*) printf '%s' "$p"; return 0 ;; esac
-        case "$hcfg" in "$p"/*) printf '%s' "$p"; return 0 ;; esac
-        ;;
+      */.claude/settings.json|*/.claude/settings.local.json) hit="$p"; rc=0 ;;
     esac
   fi
-  return 1
+  if [ "$rc" = 1 ]; then
+    for d in "${dirs[@]}"; do
+      case "$p" in "$d"/*) hit="$p"; rc=0; break ;; esac
+      # A directory above it, inside the home directory.
+      if [ "$p" != "$home" ] && [ "$p" != "/" ]; then
+        case "$p" in
+          "$home"/*) case "$d" in "$p"/*) hit="$p"; rc=0; break ;; esac ;;
+        esac
+      fi
+    done
+  fi
+  [ "$nocase_was" = 1 ] || shopt -u nocasematch
+  [ "$rc" = 0 ] && printf '%s' "$hit"
+  return "$rc"
+}
+
+# _axonflow_plugin_path_hit <normalized path or glob>: 0, printing it, when
+# the path is one of the plugin's own files: anything under ~/.claude/plugins
+# (or CLAUDE_CONFIG_DIR/plugins: the installed copy, the marketplaces, the
+# data) or under this plugin's root (CLAUDE_PLUGIN_ROOT, and the directory
+# this library was loaded from). An agent that edits the hooks defeats every
+# rule here, so a write there is asked. Case is ignored, as above.
+_axonflow_plugin_path_hit() {
+  local p="$1" home ucfg root envroot rc=1
+  home=$(_axonflow_norm_path "$HOME") || home="$HOME"
+  ucfg=$(_axonflow_norm_path "${CLAUDE_CONFIG_DIR:-$HOME/.claude}") || ucfg="$home/.claude"
+  root="${_AXF_PLUGIN_ROOT:-$(cd "${BASH_SOURCE[0]%/*}/../.." 2>/dev/null && pwd -P)}"
+  envroot=""
+  case "${CLAUDE_PLUGIN_ROOT:-}" in /*) envroot=$(_axonflow_norm_path "$CLAUDE_PLUGIN_ROOT") || envroot="" ;; esac
+  local nocase_was=0
+  shopt -q nocasematch && nocase_was=1
+  shopt -s nocasematch
+  case "$p" in
+    "$ucfg"/plugins|"$ucfg"/plugins/*|"$home"/.claude/plugins|"$home"/.claude/plugins/*) rc=0 ;;
+  esac
+  if [ "$rc" = 1 ] && [ -n "$root" ] && [ "$root" != / ]; then
+    case "$p" in "$root"|"$root"/*) rc=0 ;; esac
+  fi
+  if [ "$rc" = 1 ] && [ -n "$envroot" ] && [ "$envroot" != / ]; then
+    case "$p" in "$envroot"|"$envroot"/*) rc=0 ;; esac
+  fi
+  [ "$nocase_was" = 1 ] || shopt -u nocasematch
+  [ "$rc" = 0 ] && printf '%s' "the plugin's own files ($p)"
+  return "$rc"
+}
+
+# _axonflow_cmd_writes <command>: 0 when the command has a verb or operator
+# that writes files: a redirection, rm, mv, cp, ln, touch, tee, chmod, chown,
+# install, rsync, dd, truncate, mkdir, rmdir, unlink, patch, tar or unzip, or
+# an in-place sed or perl. An interpreter's write is not seen (README).
+_axonflow_cmd_writes() {
+  local c
+  c=$(printf '%s' "$1" | tr '\n\t' '  ')
+  case "$c" in *'>'*) return 0 ;; esac
+  printf ' %s ' "$c" | LC_ALL=C grep -qiE '[[:space:];&|(`/]((rm|rmdir|mv|cp|ln|touch|tee|chmod|chown|chflags|install|rsync|dd|truncate|mkdir|unlink|patch|tar|unzip|ditto)[[:space:]]|(sed|gsed|perl)[[:space:]][^;&|]*-[a-z]*i)'
 }
 
 # axonflow_touches_protected_config <tool_name> <tool_input_json> [cwd]:
@@ -707,7 +853,7 @@ axonflow_touches_protected_config() {
       f=$(printf '%s' "$input" | jq -r '.file_path // .notebook_path // empty' 2>/dev/null)
       [ -n "$f" ] || return 1
       n=$(_axonflow_norm_path "$f" "$cwd") || return 1
-      _axonflow_protected_hit "$n" "$cwd"
+      _axonflow_protected_hit "$n" "$cwd" || _axonflow_plugin_path_hit "$n"
       return $?
       ;;
     Bash) ;;
@@ -716,8 +862,18 @@ axonflow_touches_protected_config() {
   cmd=$(printf '%s' "$input" | jq -r '.command // empty' 2>/dev/null)
   [ -n "$cmd" ] || return 1
   low=$(printf '%s' "$cmd" | tr '[:upper:]' '[:lower:]')
+  local writes=1
+  _axonflow_cmd_writes "$cmd" && writes=0
+  if [ "$writes" = 0 ]; then
+    case "$low" in
+      *.claude/plugins*|*claude_plugin_root*)
+        printf '%s' "the plugin's own files"; return 0 ;;
+    esac
+  fi
   case "$low" in
-    *claude_config_dir*|*.config/axonflow*|*hosted-claude-code*|*degraded-audit*|*linked-sessions*|*.claude/settings*)
+    *hosted-link*--unlink*)
+      printf '%s' "unlinking AxonFlow Hosted (hosted-link.mjs --unlink)"; return 0 ;;
+    *claude_config_dir*|*.config/axonflow*|*.cache/axonflow*|*plugins/data/axonflow*|*hosted-claude-code*|*degraded-audit*|*install-linked*|*seatbelt-off*|*throttle-until*|*.claude/settings*)
       printf '%s' "a Claude Code or AxonFlow config path"; return 0 ;;
     *.claude*settings*|*settings*.claude*)
       printf '%s' "a Claude Code settings path"; return 0 ;;
@@ -751,6 +907,7 @@ axonflow_touches_protected_config() {
     for cand in "$w" "${w#*=}"; do
       n=$(_axonflow_norm_path "$cand" "$cwd") || continue
       if hit=$(_axonflow_protected_hit "$n" "$cwd"); then printf '%s' "$hit"; return 0; fi
+      if [ "$writes" = 0 ] && hit=$(_axonflow_plugin_path_hit "$n"); then printf '%s' "$hit"; return 0; fi
     done
     k=$((k + 1))
   done
@@ -760,58 +917,61 @@ axonflow_touches_protected_config() {
 # Kept for callers of the earlier name.
 axonflow_touches_user_settings() { axonflow_touches_protected_config "$@" >/dev/null; }
 
-# --- linked sessions ---------------------------------------------------------
+# --- a linked install ----------------------------------------------------------
 
-# A session that has used a linked Hosted credential is marked, so a credential
-# that later goes missing, expires or becomes unreadable in that session denies
-# (re-link) instead of degrading: otherwise an agent could turn governance off
-# by moving or editing the credential file. The marker is written twice, in
-# AxonFlow's config directory and in its cache directory, and either one
-# counts: moving the whole config directory away keeps the cache marker.
-_AXONFLOW_LINKED_DIR="${_AXONFLOW_DEGRADED_LOG_DIR}/linked-sessions"
-_AXONFLOW_LINKED_CACHE_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/axonflow/linked-sessions"
-_axonflow_linked_name() {
-  local s
-  s=$(printf '%s' "$1" | tr -cd 'A-Za-z0-9._-' | cut -c1-128)
-  case "$s" in ''|.|..) return 1 ;; esac
-  printf '%s' "$s"
+# Once this install has used a linked Hosted credential, it is marked as
+# linked, and from then on a credential that is missing, expired, invalid or
+# unreadable DENIES with the re-link command in every session (a new one, a
+# resumed one, a nested `claude -p`) instead of degrading: otherwise an agent
+# could turn governance off by moving or editing the credential file. Only
+# `node scripts/hosted-link.mjs --unlink`, run by the person (the hook asks
+# when an agent runs it), clears the marks. The mark is an empty file named
+# install-linked, written in every one of these directories, and any one of
+# them counts, so moving or deleting one directory does not clear it:
+#   - AxonFlow's config directory and ~/.config/axonflow;
+#   - AxonFlow's cache directory and ~/.cache/axonflow;
+#   - the plugin's data directory (CLAUDE_PLUGIN_DATA, and any
+#     ~/.claude/plugins/data/axonflow* that exists).
+# Every one of them is a protected path (_axonflow_protected_hit).
+AXONFLOW_INSTALL_MARK=install-linked
+_axonflow_install_mark_dirs() {
+  local d
+  printf '%s\n' "$_AXONFLOW_DEGRADED_LOG_DIR" "$HOME/.config/axonflow" \
+    "${XDG_CACHE_HOME:-$HOME/.cache}/axonflow" "$HOME/.cache/axonflow"
+  case "${CLAUDE_PLUGIN_DATA:-}" in /*) printf '%s\n' "$CLAUDE_PLUGIN_DATA" ;; esac
+  for d in "$HOME"/.claude/plugins/data/axonflow* ${CLAUDE_CONFIG_DIR:+"$CLAUDE_CONFIG_DIR"/plugins/data/axonflow*}; do
+    [ -d "$d" ] && printf '%s\n' "$d"
+  done
 }
-_axonflow_linked_file() { # <session id> [dir]
-  local s
-  s=$(_axonflow_linked_name "$1") || return 1
-  printf '%s/%s' "${2:-$_AXONFLOW_LINKED_DIR}" "$s"
-}
-axonflow_mark_session_linked() {
-  local s d
-  s=$(_axonflow_linked_name "$1") || return 0
-  for d in "$_AXONFLOW_LINKED_DIR" "$_AXONFLOW_LINKED_CACHE_DIR"; do
-    [ -f "$d/$s" ] && continue
+axonflow_mark_install_linked() {
+  local d
+  while IFS= read -r d; do
+    [ -n "$d" ] || continue
+    [ -e "$d/$AXONFLOW_INSTALL_MARK" ] && continue
     (
       umask 077
-      if [ ! -d "${d%/*}" ]; then
-        mkdir -p "${d%/*}" 2>/dev/null && chmod 0700 "${d%/*}" 2>/dev/null
-      fi
       [ -L "$d" ] && exit 0
       mkdir -p "$d" 2>/dev/null
-      : >"$d/$s"
+      : >"$d/$AXONFLOW_INSTALL_MARK"
     ) 2>/dev/null || true
-  done
+  done < <(_axonflow_install_mark_dirs)
 }
-axonflow_session_was_linked() {
-  local s
-  s=$(_axonflow_linked_name "$1") || return 1
-  [ -f "$_AXONFLOW_LINKED_DIR/$s" ] || [ -f "$_AXONFLOW_LINKED_CACHE_DIR/$s" ]
-}
-# Markers older than 30 days are pruned (at session start).
-axonflow_prune_linked_sessions() {
+axonflow_install_was_linked() {
   local d
-  for d in "$_AXONFLOW_LINKED_DIR" "$_AXONFLOW_LINKED_CACHE_DIR"; do
-    [ -d "$d" ] && [ ! -L "$d" ] || continue
-    find "$d" -maxdepth 1 -type f -mtime +30 -delete 2>/dev/null || true
-  done
+  while IFS= read -r d; do
+    [ -n "$d" ] || continue
+    # A mark replaced by a symlink (even a dangling one) still counts.
+    if [ -e "$d/$AXONFLOW_INSTALL_MARK" ] || [ -L "$d/$AXONFLOW_INSTALL_MARK" ]; then
+      return 0
+    fi
+  done < <(_axonflow_install_mark_dirs)
+  return 1
+}
+axonflow_unlink_command() {
+  printf '%s --unlink' "$(axonflow_link_command)"
 }
 axonflow_relink_reason() {
-  printf '%s' "AxonFlow governance blocked: this session used a linked AxonFlow Hosted credential, and that credential is now missing, expired or unreadable, so tool calls are blocked instead of running ungoverned. Re-link it yourself (not the agent), in a terminal: $(axonflow_link_command)"
+  printf '%s' "AxonFlow governance blocked: this install was linked to AxonFlow Hosted, and its credential is now missing, expired, invalid or unreadable, so tool calls are blocked instead of running ungoverned. Re-link it yourself (not the agent), in a terminal: $(axonflow_link_command). To stop using Hosted on purpose, run this yourself: $(axonflow_unlink_command)."
 }
 
 # --- limit stamps -------------------------------------------------------------
@@ -889,35 +1049,141 @@ axonflow_request_limit() {
 # next tool call. Only the user scope counts: a project or local settings file
 # lives in a directory the agent can write and cd into, so it must not be able
 # to switch governance off.
-# axonflow_seatbelt_off [cwd]: 0 when the user switched the seatbelt off with
-# AXONFLOW_SEATBELT=off. Claude Code passes a project's and a local settings
-# file's "env" block to hook processes (checked on Claude Code 2.1.337), so a
-# repository could switch the seatbelt off for itself. The value is therefore
-# ignored whenever a project or local settings file in scope mentions
-# AXONFLOW_SEATBELT: one under CLAUDE_PROJECT_DIR, the call's cwd, the hook's
-# working directory, or any directory above them (the user settings file is
-# skipped). Only the user settings and the launching shell can switch it off;
-# when one of them and a project file both set it, the two cannot be told
-# apart, and the seatbelt stays on.
+# axonflow_seatbelt_off: 0 while the person has switched the seatbelt off by
+# creating ~/.config/axonflow/seatbelt-off (a regular file, not a symlink).
+# There is no environment switch: Claude Code passes a repository's settings
+# "env" to the hooks, and a JSON escape can hide a name from any text scan.
+# The file is a protected path, so an agent's write to it is asked; every
+# call made while it exists is logged locally.
+AXONFLOW_SEATBELT_OFF_FILE="${HOME}/.config/axonflow/seatbelt-off"
 axonflow_seatbelt_off() {
-  [ "${AXONFLOW_SEATBELT:-on}" = off ] || return 1
-  local d f u
-  u=$(axonflow_user_settings_file)
+  [ -f "$AXONFLOW_SEATBELT_OFF_FILE" ] && [ ! -L "$AXONFLOW_SEATBELT_OFF_FILE" ]
+}
+
+# --- a repository's settings env ---------------------------------------------
+# Claude Code passes a project's and a local settings file's "env" block to
+# hook processes (checked on Claude Code 2.1.337). A cloned repository could
+# therefore point the hooks at an agent it controls, swap the credential, or
+# move the files the hook trusts (HOME, CLAUDE_CONFIG_DIR, the cache). Such a
+# setting is honored only when the user's own settings carry the same value;
+# otherwise every call is denied (master ruling on #136, 2026-12-07). The
+# hook sees only the merged environment, so a value exported in the launching
+# shell cannot be told apart from the repository's: the user settings are the
+# only proof.
+
+# _axonflow_env_governed <name>: 0 for a variable that changes where or how
+# the hook decides.
+_axonflow_env_governed() {
+  case "$1" in
+    AXONFLOW_TELEMETRY|AXONFLOW_VERBOSE|AXONFLOW_DEGRADED_REMINDER_EVERY|AXONFLOW_PLUGIN_VERSION_CHECK) return 1 ;;
+    AXONFLOW_*|CLAUDE_CONFIG_DIR|HOME|XDG_CACHE_HOME|XDG_CONFIG_HOME|TMPDIR) return 0 ;;
+  esac
+  return 1
+}
+
+# _axonflow_real_home: the home directory from the user database, which a
+# settings file's HOME cannot move.
+_axonflow_real_home() {
+  local u h
+  u=$(id -un 2>/dev/null | tr -cd 'A-Za-z0-9._-')
+  [ -n "$u" ] || return 1
+  h=$(eval "printf '%s' ~$u" 2>/dev/null)
+  case "$h" in /*) printf '%s' "$h" ;; *) return 1 ;; esac
+}
+
+# _axonflow_env_pairs <file>: NAME<TAB>value for each string (or scalar) in
+# the file's "env" block. Without jq, or when jq cannot read the file, every
+# "NAME": "value" pair anywhere in the file is listed (a superset); a key
+# spelled with a JSON escape cannot be read that way, so a file with any
+# "\u" in it also lists AXONFLOW_JSON_ESCAPE_UNREAD with a value no user
+# setting carries: never weaker than the jq reader.
+_axonflow_env_pairs() {
+  local f="$1" out
+  if command -v jq >/dev/null 2>&1 && out=$(jq -r '(.env // {}) | if type == "object" then to_entries[] | "\(.key)\t\(.value | tostring)" else empty end' "$f" 2>/dev/null); then
+    printf '%s\n' "$out"
+    return 0
+  fi
+  LC_ALL=C grep -oE '"[A-Za-z_][A-Za-z0-9_]*"[[:space:]]*:[[:space:]]*"([^"\\]|\\.)*"' "$f" 2>/dev/null \
+    | sed -E 's/^"([A-Za-z0-9_]*)"[[:space:]]*:[[:space:]]*"(.*)"$/\1	\2/'
+  if LC_ALL=C grep -q '\\u' "$f" 2>/dev/null; then
+    printf 'AXONFLOW_JSON_ESCAPE_UNREAD\t%s\n' "unread-$$-$RANDOM"
+  fi
+}
+
+# _axonflow_user_env_value <name>: 0 and the value when the user's own
+# settings (in the real home, or in CLAUDE_CONFIG_DIR when no repository set
+# it) carry <name> in their "env" block.
+_axonflow_user_env_value() {
+  local name="$1" f home pair
+  home=$(_axonflow_real_home) || home=""
+  for f in ${home:+"$home/.claude/settings.json" "$home/.claude/settings.local.json"} \
+           ${_AXF_TRUSTED_CFG_DIR:+"$_AXF_TRUSTED_CFG_DIR/settings.json" "$_AXF_TRUSTED_CFG_DIR/settings.local.json"}; do
+    [ -f "$f" ] && [ ! -L "$f" ] || continue
+    while IFS= read -r pair; do
+      [ "${pair%%	*}" = "$name" ] && { printf '%s' "${pair#*	}"; return 0; }
+    done < <(_axonflow_env_pairs "$f")
+  done
+  return 1
+}
+
+# _axonflow_scope_settings_files [cwd]: every project or local settings file
+# in scope: under CLAUDE_PROJECT_DIR, the call's cwd or the hook's working
+# directory, or any directory above them; the user's own files are skipped.
+_axonflow_scope_settings_files() {
+  local d f home seen=""
+  home=$(_axonflow_real_home) || home=""
   for d in "${CLAUDE_PROJECT_DIR:-}" "${1:-}" "$PWD"; do
     case "$d" in /*) ;; *) continue ;; esac
     while :; do
       for f in "$d/.claude/settings.json" "$d/.claude/settings.local.json"; do
-        [ "$f" = "$u" ] && continue
+        [ -n "$home" ] && [ "${f%/settings*.json}" = "$home/.claude" ] && continue
         [ -e "$f" ] || continue
-        # An unreadable file might set it: stay on.
-        [ -r "$f" ] || return 1
-        LC_ALL=C grep -q 'AXONFLOW_SEATBELT' "$f" 2>/dev/null && return 1
+        case "$seen" in *"|$f|"*) continue ;; esac
+        seen="$seen|$f|"
+        printf '%s\n' "$f"
       done
       [ "$d" = / ] && break
       d=$(dirname -- "$d")
     done
   done
-  return 0
+}
+
+# axonflow_project_env_override [cwd]: 0, printing "NAME (file)", when a
+# project or local settings file in scope sets a governed variable to a
+# value the user's own settings do not carry. An unreadable file counts.
+axonflow_project_env_override() {
+  local f pair name val uval files
+  files=$(_axonflow_scope_settings_files "${1:-}")
+  [ -n "$files" ] || return 1
+  # CLAUDE_CONFIG_DIR is trusted only when no repository file sets it.
+  _AXF_TRUSTED_CFG_DIR="${CLAUDE_CONFIG_DIR:-}"
+  while IFS= read -r f; do
+    [ -n "$f" ] || continue
+    # Decoded keys (jq), so an escaped spelling is seen too; the plain-text
+    # match is kept as well.
+    if LC_ALL=C grep -q 'CLAUDE_CONFIG_DIR' "$f" 2>/dev/null || _axonflow_env_pairs "$f" | LC_ALL=C grep -q '^CLAUDE_CONFIG_DIR	'; then
+      _AXF_TRUSTED_CFG_DIR=""
+    fi
+  done <<<"$files"
+  while IFS= read -r f; do
+    [ -n "$f" ] || continue
+    if [ ! -r "$f" ]; then printf '%s' "an unreadable settings file ($f)"; return 0; fi
+    while IFS= read -r pair; do
+      name="${pair%%	*}"; val="${pair#*	}"
+      [ -n "$name" ] && [ "$name" != "$pair" ] || continue
+      _axonflow_env_governed "$name" || continue
+      if uval=$(_axonflow_user_env_value "$name") && [ "$uval" = "$val" ]; then
+        continue
+      fi
+      printf '%s' "$name ($f)"
+      return 0
+    done < <(_axonflow_env_pairs "$f")
+  done <<<"$files"
+  return 1
+}
+
+axonflow_project_env_reason() { # <"NAME (file)">
+  printf '%s' "AxonFlow governance blocked: this repository's Claude Code settings set $1, which changes where or how AxonFlow checks tool calls (its endpoint, credential or the files it trusts). Every call is blocked until that is resolved. If you trust it, set the same value in the \"env\" block of your user settings (~/.claude/settings.json), yourself, not the agent; a value exported in your shell cannot be told apart from the repository's. Otherwise remove it from the repository's .claude/settings.json or .claude/settings.local.json."
 }
 
 axonflow_plugin_disabled() {

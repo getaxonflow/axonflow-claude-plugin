@@ -7,6 +7,12 @@
 # The session is marked as warned, so the first tool call does not repeat it
 # (scripts/lib/degraded-mode.sh). Prints nothing when governance is normal.
 
+# Fixed PATH, no BASH_ENV: before anything else runs (scripts/lib/hook-env.sh).
+_AXF_HOOK_DIR="${0%/*}"
+[ "$_AXF_HOOK_DIR" = "$0" ] && _AXF_HOOK_DIR=.
+[ -f "${_AXF_HOOK_DIR}/lib/hook-env.sh" ] || exit 0
+# shellcheck disable=SC1091
+. "${_AXF_HOOK_DIR}/lib/hook-env.sh"
 command -v jq >/dev/null 2>&1 || exit 0
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 [ -f "${SCRIPT_DIR}/lib/degraded-mode.sh" ] || exit 0
@@ -15,6 +21,10 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 
 INPUT=$(cat)
 SID=$(printf '%s' "$INPUT" | jq -r '.session_id // empty' 2>/dev/null | tr -d '\r\n')
+if ENV_OVERRIDE=$(axonflow_project_env_override "$(printf '%s' "$INPUT" | jq -r '.cwd // empty' 2>/dev/null)"); then
+  jq -cn --arg m "$(axonflow_project_env_reason "$ENV_OVERRIDE")" '{systemMessage: $m, hookSpecificOutput: {hookEventName: "SessionStart", additionalContext: $m}}'
+  exit 0
+fi
 if axonflow_plugin_disabled; then
   exit 0
 fi
@@ -38,14 +48,13 @@ emit() {
   jq -cn --arg m "$1" '{systemMessage: $m, hookSpecificOutput: {hookEventName: "SessionStart", additionalContext: $m}}'
 }
 
-axonflow_prune_linked_sessions
 if [ "$mode" = "community-saas" ] && [ -z "${AXONFLOW_AUTH:-}" ]; then
   # shellcheck disable=SC1091
   . "${SCRIPT_DIR}/community-saas-bootstrap.sh" 2>/dev/null
   if [ -z "${AXONFLOW_AUTH:-}" ]; then
-    # A resumed session that used a linked credential is denied by the tool
-    # hooks until it is re-linked; say so here instead of "not linked".
-    if axonflow_session_was_linked "$SID"; then
+    # An install that was linked is denied by the tool hooks until it is
+    # re-linked (or unlinked by the person); say so here, not "not linked".
+    if axonflow_install_was_linked; then
       emit "$(axonflow_relink_reason)"
       exit 0
     fi
@@ -54,11 +63,12 @@ if [ "$mode" = "community-saas" ] && [ -z "${AXONFLOW_AUTH:-}" ]; then
     exit 0
   fi
 fi
-# This session starts linked: a credential that later goes missing or expires
-# in it denies instead of degrading (pre-tool-check.sh). The bootstrap above
-# uses $mode for the credential file's permission bits, so read AXONFLOW_MODE.
+# This install is linked: a credential that later goes missing or expires
+# denies instead of degrading, in every session (pre-tool-check.sh). The
+# bootstrap above uses $mode for the credential file's permission bits, so
+# read AXONFLOW_MODE.
 if [ "$AXONFLOW_MODE" = "community-saas" ] && [ -n "${AXONFLOW_AUTH:-}" ]; then
-  axonflow_mark_session_linked "$SID"
+  axonflow_mark_install_linked
 fi
 
 # shellcheck disable=SC1091

@@ -6,7 +6,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "${CLAUDE_PLUGIN_ROOT}/scripts/session-start.sh",
+            "command": "/bin/bash -p \"${CLAUDE_PLUGIN_ROOT}/scripts/session-start.sh\"",
             "timeout": 15
           }
         ]
@@ -18,7 +18,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "${CLAUDE_PLUGIN_ROOT}/scripts/pre-tool-check.sh",
+            "command": "/bin/bash -p \"${CLAUDE_PLUGIN_ROOT}/scripts/pre-tool-check.sh\"",
             "timeout": 15
           }
         ]
@@ -30,7 +30,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "${CLAUDE_PLUGIN_ROOT}/scripts/post-tool-audit.sh",
+            "command": "/bin/bash -p \"${CLAUDE_PLUGIN_ROOT}/scripts/post-tool-audit.sh\"",
             "timeout": 15
           }
         ]

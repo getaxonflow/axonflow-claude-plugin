@@ -614,7 +614,9 @@ fi
 # default endpoint, and a curl shim that sends it to the mock) where it degrades,
 # and self-hosted against the mock where it keeps the deny. A result without
 # a boolean 'allowed' is not a limit and denies in both.
-HOSTED_SHIM=$(mktemp -d -t axonflow-hshim.XXXXXX)
+# Under the plugin's tests/.run/: the only PATH entries the hooks keep.
+mkdir -p "$PLUGIN_DIR/tests/.run"
+HOSTED_SHIM=$(mktemp -d "$PLUGIN_DIR/tests/.run/hshim.XXXXXX")
 REAL_CURL=$(command -v curl)
 cat > "$HOSTED_SHIM/curl" <<SHIM
 #!/bin/bash

@@ -8,21 +8,33 @@
 # This script is best-effort: failures never block tool execution.
 # No set -e — individual command failures are handled gracefully.
 
-# Fail-open: if jq/curl not available, exit silently
-if ! command -v jq &>/dev/null || ! command -v curl &>/dev/null; then
+# Fixed PATH, no BASH_ENV: before anything else runs (scripts/lib/hook-env.sh).
+_AXF_HOOK_DIR="${0%/*}"
+[ "$_AXF_HOOK_DIR" = "$0" ] && _AXF_HOOK_DIR=.
+[ -f "${_AXF_HOOK_DIR}/lib/hook-env.sh" ] || exit 0
+# shellcheck disable=SC1091
+. "${_AXF_HOOK_DIR}/lib/hook-env.sh"
+
+# Read the hook input once. A repository's settings env that redirects
+# governance, or a plugin disabled in Claude Code's settings, stands the audit
+# down at once, silently (the pre hook denies the call and says why).
+# (scripts/lib/degraded-mode.sh).
+INPUT=$(cat)
+[ -f "${_AXF_HOOK_DIR}/lib/degraded-mode.sh" ] || exit 0
+# shellcheck disable=SC1091
+. "${_AXF_HOOK_DIR}/lib/degraded-mode.sh"
+_AXF_ENV_CWD=""
+command -v jq >/dev/null 2>&1 && _AXF_ENV_CWD=$(printf '%s' "$INPUT" | jq -r '.cwd // empty' 2>/dev/null)
+if axonflow_project_env_override "$_AXF_ENV_CWD" >/dev/null; then
+  exit 0
+fi
+if axonflow_plugin_disabled; then
   exit 0
 fi
 
-# Read the hook input once. A plugin disabled in Claude Code's settings stands
-# down at once, even in a session that loaded these hooks before the disable
-# (scripts/lib/degraded-mode.sh).
-INPUT=$(cat)
-if [ -f "$(dirname "$0")/lib/degraded-mode.sh" ]; then
-  # shellcheck disable=SC1091
-  . "$(dirname "$0")/lib/degraded-mode.sh"
-  if axonflow_plugin_disabled; then
-    exit 0
-  fi
+# Fail-open: if jq/curl not available, exit silently
+if ! command -v jq &>/dev/null || ! command -v curl &>/dev/null; then
+  exit 0
 fi
 
 # Endpoint resolution per ADR-048: default to AxonFlow Community SaaS only when
@@ -40,7 +52,7 @@ case "$ENDPOINT" in
   https://try.getaxonflow.com|https://try-staging.getaxonflow.com) AXONFLOW_MODE="community-saas" ;;
 esac
 export AXONFLOW_MODE
-REQUEST_TIMEOUT_SECONDS="${AXONFLOW_TIMEOUT_SECONDS:-5}"
+REQUEST_TIMEOUT_SECONDS=$(axonflow_clamp_timeout "${AXONFLOW_TIMEOUT_SECONDS:-}" 5)
 
 # Bootstrap the Community-SaaS credential if needed. No-op in self-hosted mode.
 # Pre-tool-check ran first and likely already wrote the registration file; this
@@ -234,8 +246,8 @@ case "$TOOL_NAME" in
 esac
 
 if [ -n "$OUTPUT_TEXT" ] && [ "$OUTPUT_TEXT" != "null" ]; then
-  SCAN_BODY=$(mktemp)
-  SCAN_HEADERS=$(mktemp)
+  SCAN_BODY=$(axonflow_mktemp)
+  SCAN_HEADERS=$(axonflow_mktemp)
   trap 'rm -f "$SCAN_BODY" "$SCAN_HEADERS"' EXIT
   SCAN_HTTP=$(curl -sS --max-time "$REQUEST_TIMEOUT_SECONDS" \
     -D "$SCAN_HEADERS" -o "$SCAN_BODY" -w '%{http_code}' \

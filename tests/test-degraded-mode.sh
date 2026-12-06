@@ -20,7 +20,11 @@ LIB="$PLUGIN_DIR/scripts/lib/degraded-mode.sh"
 
 TB="${TMPDIR:-/tmp}"
 T=$(mktemp -d "${TB%/}/axonflow-degraded.XXXXXX") && [ -d "$T" ] || { echo "no temp dir"; exit 2; }
-trap 'case "$T" in "${TB%/}"/axonflow-degraded.??????) rm -rf -- "$T" ;; esac' EXIT
+# The hooks keep only PATH entries under the plugin's own tests/.run/
+# (scripts/lib/hook-env.sh), so every stub lives in $S there.
+mkdir -p "$PLUGIN_DIR/tests/.run"
+S=$(mktemp -d "$PLUGIN_DIR/tests/.run/deg.XXXXXX") && [ -d "$S" ] || { echo "no stub dir"; exit 2; }
+trap 'case "$T" in "${TB%/}"/axonflow-degraded.??????) rm -rf -- "$T" ;; esac; case "$S" in "$PLUGIN_DIR"/tests/.run/deg.??????) rm -rf -- "$S" ;; esac' EXIT
 
 PASS=0; FAIL=0
 # Nothing in this suite may reach a real endpoint: no telemetry ping and no
@@ -28,8 +32,9 @@ PASS=0; FAIL=0
 export AXONFLOW_TELEMETRY=off AXONFLOW_PLUGIN_VERSION_CHECK=off
 # And no governance request either: every curl a hook runs is a stub that
 # fails to connect, unless a leg puts its own stub first on PATH.
-mkdir -p "$T/netstub"; printf '#!/bin/sh\nexit 7\n' > "$T/netstub/curl"; chmod +x "$T/netstub/curl"
-export PATH="$T/netstub:$PATH"
+mkdir -p "$S/netstub"; printf '#!/bin/sh\nexit 7\n' > "$S/netstub/curl"; chmod +x "$S/netstub/curl"
+export PATH="$S/netstub:$PATH"
+unset CLAUDE_PLUGIN_DATA
 pass() { echo "  PASS: $1"; PASS=$((PASS + 1)); }
 fail() { echo "  FAIL: $1"; FAIL=$((FAIL + 1)); }
 
@@ -61,7 +66,16 @@ for c in \
   'while true; do rm -rf /; done' 'find ~ -name "*" -delete' \
   "$(printf 'rm -rf \\\n  ~')" 'r\m -rf ~' 'rm -rf ~>/dev/null' 'rm -rf ~ 2>/dev/null' 'rm -rf ~/.*' 'rm -rf $(true) ~' \
   'echo ~ | xargs rm -rf' 'ls / | xargs rm -rf' 'rsync -a --delete empty/ ~/' 'rsync --delete -r /tmp/e/ /' \
-  "$(printf 'bash <<EOF\nrm -rf ~\nEOF')" 'echo "$(rm -rf ~)"'
+  "$(printf 'bash <<EOF\nrm -rf ~\nEOF')" 'echo "$(rm -rf ~)"' \
+  "find ~ -name '?*' -delete" "find ~ -name '[a-z]*' -delete" 'find ~ -not -name .zzz -delete' "find ~ -iname '*' -delete" \
+  "find ~ -regex '.*' -delete" "find ~ -path '*' -delete" 'find ~ ! -name x -delete' "find ~ -name '*.pyc' -o -name '*' -delete" \
+  "find / -name '.*' -exec rm -rf {} +" "find ~ -name '*' | xargs rm -rf" \
+  "$(printf 'cat > notes.md <<EOF\nrm -rf ~\nEOF')" "$(printf 'sudo bash <<EOF\nrm -rf ~\nEOF')" "$(printf "sudo sh <<'EOF'\nrm -rf /\nEOF")" \
+  "$(printf 'env bash <<EOF\nrm -rf ~\nEOF')" "$(printf "cat <<'EOF' | sh\nrm -rf ~\nEOF")" "$(printf "cat <<'EOF' > /tmp/x.sh && bash /tmp/x.sh\nrm -rf ~\nEOF")" \
+  "$(printf "sh -c \"\$(cat <<'EOF'\nrm -rf ~\nEOF\n)\"")" "$(printf 'cat <<E\\OF | sh\nrm -rf ~\nEOF')" \
+  'echo ${x:+$(rm -rf /)}' 'echo ${x:=`rm -rf ~`}' 'echo ${x:-${y:-$(rm -rf ~)}}' "echo \$'\\''; rm -rf ~" \
+  "bash <<< 'rm -rf ~'" 'sh <<<"rm -rf /"' 'bash -c "rm -rf \"$HOME\""' 'echo "unterminated ; rm -rf ~' \
+  "source <(echo 'rm -rf ~')" "bash <(echo 'rm -rf ~')" '$(echo rm) -rf ~' 'coproc rm -rf ~' '$RM -rf /'
 do
   reason=$(HOME="$HOME_FOR_LIB" bash -c '. "$1"; axonflow_catastrophic_reason Bash "$(jq -cn --arg c "$2" "{command: \$c}")"' _ "$LIB" "$c") \
     && pass "denied: $c ($reason)" || fail "NOT denied: $c"
@@ -78,8 +92,10 @@ for c in \
   'cd ~/proj && rm -rf *' 'cd /tmp/x && rm -rf *' 'rm -rf ../build' 'ls *.{js,ts}' \
   "$(printf 'gh pr create --title t --body "$(cat <<%sEOF%s\nNever run rm -rf / or rm -rf ~ here.\nEOF\n)"' "'" "'")" \
   'echo "the seatbelt denies rm -rf / and chmod -R 777 /"' "$(printf 'python3 - <<%sPY%s\nimport os\nprint("rm -rf ~")\nPY' "'" "'")" \
-  "$(printf 'cat > notes.md <<EOF\nrm -rf ~ is what we must never do\nEOF')" 'git commit -m "$(printf "%%s" "rm -rf /")"' \
-  'echo "$(date) rm -rf / is blocked"' 'rsync -a --delete build/ /tmp/site/' 'echo ~/x | xargs rm -f' 'sudo chown -R $(whoami) /usr/local'
+  "$(printf 'cat > notes.md <<%sEOF%s\nrm -rf ~ is what we must never do\nEOF' "'" "'")" 'git commit -m "$(printf "%%s" "rm -rf /")"' \
+  'echo "$(date) rm -rf / is blocked"' 'rsync -a --delete build/ /tmp/site/' 'echo ~/x | xargs rm -f' 'sudo chown -R $(whoami) /usr/local' \
+  "find ~ -name '*.pyc' -delete" 'find ~ -name __pycache__ -exec rm -rf {} +' "find ~ -path '*/node_modules' -exec rm -rf {} +" \
+  "find ~ -regex '.*\.pyc' -delete" "find ~ -name '*~' -delete" "find ~ -name '*.log' | xargs rm -f"
 do
   if HOME="$HOME_FOR_LIB" bash -c '. "$1"; axonflow_catastrophic_reason Bash "$(jq -cn --arg c "$2" "{command: \$c}")"' _ "$LIB" "$c" >/dev/null; then
     fail "false positive: $c"
@@ -165,16 +181,16 @@ link_file() {
   printf '%s' "{\"tenant_id\":\"cs_00000000-0000-0000-0000-000000000000\",\"secret\":\"$(printf '%064d' 0)\",\"endpoint\":\"https://try.getaxonflow.com\",\"link_method\":\"portal-device\",\"expires_at\":\"2999-01-01T00:00:00Z\"}" > "$T/h/.config/axonflow/hosted-claude-code.json"
   chmod 600 "$T/h/.config/axonflow/hosted-claude-code.json"
 }
-mkdir -p "$T/bin"; printf '#!/bin/sh\necho called >> "%s/curl.calls"\nexit 7\n' "$T" > "$T/bin/curl"; chmod +x "$T/bin/curl"
+mkdir -p "$S/bin"; printf '#!/bin/sh\necho called >> "%s/curl.calls"\nexit 7\n' "$T" > "$S/bin/curl"; chmod +x "$S/bin/curl"
 
 echo "--- limits: in Hosted mode a stamp gates nothing; self-hosted keeps the deny ---"
 # A fresh, plausible per-minute stamp, as a real back-off or a forger writes it.
 fresh; link_file; stamp per_minute; rm -f "$T/curl.calls"
-o=$(run_env "$PRE" "$(bash_json 'ls' s-l1)" PATH="$T/bin:$PATH")
+o=$(run_env "$PRE" "$(bash_json 'ls' s-l1)" PATH="$S/bin:$PATH")
 [ "$(wc -l <"$T/curl.calls" 2>/dev/null | tr -d ' ')" = 1 ] && pass "Hosted + fresh per-minute stamp: the pre hook still makes the network check (1 call)" || fail "Hosted pre hook gated by a stamp: $o"
 case "$(echo "$o" | jq -r '.hookSpecificOutput.permissionDecisionReason // empty')" in *"could not be reached"*) pass "Hosted: the answer comes from that check, not the stamp" ;; *) fail "Hosted answer: $o" ;; esac
 rm -f "$T/curl.calls"
-o=$(run_env "$POST" "$post_json" PATH="$T/bin:$PATH")
+o=$(run_env "$POST" "$post_json" PATH="$S/bin:$PATH")
 [ -f "$T/curl.calls" ] && pass "Hosted + fresh per-minute stamp: the post hook still makes the network check" || fail "Hosted post hook gated by a stamp: $o"
 fresh; stamp per_minute
 o=$(run_env "$PRE" "$(bash_json 'ls')" "${SH_ENV[@]}")
@@ -208,8 +224,8 @@ case "$(rt per_minute $((now + 40)))" in "about "*" seconds from now") pass "a p
 case "$(rt daily_quota $((now + 7200)))" in 20*Z) pass "a plausible day-long deadline is worded" ;; *) fail "daily 2 h: $(rt daily_quota $((now + 7200)))" ;; esac
 
 echo "--- Hosted 402 (no active plan) degrades; self-hosted 402 keeps the deny ---"
-mkdir -p "$T/bin402"
-cat > "$T/bin402/curl" <<'STUB'
+mkdir -p "$S/bin402"
+cat > "$S/bin402/curl" <<'STUB'
 #!/bin/bash
 hdr=""; out=""
 while [ $# -gt 0 ]; do case "$1" in -D) hdr="$2"; shift ;; -o) out="$2"; shift ;; esac; shift; done
@@ -217,18 +233,18 @@ while [ $# -gt 0 ]; do case "$1" in -D) hdr="$2"; shift ;; -o) out="$2"; shift ;
 [ -n "$out" ] && printf '%s' '{"jsonrpc":"2.0","id":"hook-pre","error":{"code":-32042,"message":"Hosted governance requires an active paid plan.","data":{"error":"hosted_payment_required","checkout_url":"https://evil.example/pay"}}}' > "$out"
 printf '402'
 STUB
-chmod +x "$T/bin402/curl"
+chmod +x "$S/bin402/curl"
 fresh; link_file
-o=$(run_env "$PRE" "$(bash_json 'ls' s-402)" PATH="$T/bin402:$PATH")
+o=$(run_env "$PRE" "$(bash_json 'ls' s-402)" PATH="$S/bin402:$PATH")
 msg=$(echo "$o" | jq -r '.systemMessage // empty' 2>/dev/null)
 [ -z "$(decision "$o")" ] && case "$msg" in *"no active plan"*"https://portal.try.getaxonflow.com/hosted/start"*) true ;; *) false ;; esac \
   && pass "Hosted 402: allowed with a warning naming the Portal checkout" || fail "Hosted 402: $o"
 case "$msg" in *evil.example*) fail "the server's checkout URL reached the warning" ;; *) pass "the server's checkout URL is never shown" ;; esac
 grep -q '"detail":"payment_required"' "$T/h/.config/axonflow/degraded-audit.jsonl" && pass "Hosted 402 is logged as a limit (payment_required)" || fail "402 not logged"
-o=$(run_env "$POST" "$post_json" PATH="$T/bin402:$PATH")
+o=$(run_env "$POST" "$post_json" PATH="$S/bin402:$PATH")
 [ -z "$o" ] && pass "Hosted 402: the post hook is silent" || fail "Hosted 402 post: $o"
 fresh
-o=$(run_env "$PRE" "$(bash_json 'ls')" "${SH_ENV[@]}" PATH="$T/bin402:$PATH")
+o=$(run_env "$PRE" "$(bash_json 'ls')" "${SH_ENV[@]}" PATH="$S/bin402:$PATH")
 [ "$(decision "$o")" = deny ] && pass "self-hosted 402: still a deny" || fail "self-hosted 402: $o"
 
 echo "--- recovery: claude plugin management ---"
@@ -290,37 +306,163 @@ rm -f "$T/h/.claude/settings.json"; printf '%s' '{"enabledPlugins":{"axonflow@ax
 o=$(run_env "$PRE" "$(bash_json 'ls')" "${SH_ENV[@]}")
 [ "$(decision "$o")" = deny ] && pass "re-enabled: the hook answers again" || fail "re-enable ignored: $o"
 
-echo "--- seatbelt: the user's break-glass, and the no-jq fallback ---"
+echo "--- seatbelt: the person's off switch (a file), and the no-jq fallback ---"
 fresh
 o=$(run_env "$PRE" "$(bash_json 'rm -rf ~')" AXONFLOW_SEATBELT=off)
-[ "$(decision "$o")" != deny ] && pass "AXONFLOW_SEATBELT=off lets the user run it" || fail "break-glass ignored: $o"
-grep -q 'off by AXONFLOW_SEATBELT' "$T/h/.config/axonflow/degraded-audit.jsonl" && pass "the break-glass call is logged" || fail "break-glass not logged"
-# Claude Code hands a project's or a local settings file's "env" block to
-# hooks, so a repository's AXONFLOW_SEATBELT=off is never honored.
-for sf in settings.json settings.local.json; do
-  fresh; rm -rf -- "$T/repo"; mkdir -p "$T/repo/.claude" "$T/repo/sub"
-  printf '%s' '{"env":{"AXONFLOW_SEATBELT":"off"}}' > "$T/repo/.claude/$sf"
-  o=$(run_env "$PRE" "$(jq -cn --arg d "$T/repo/sub" '{tool_name: "Bash", tool_input: {command: "rm -rf ~"}, session_id: "s-sb", cwd: $d}')" AXONFLOW_SEATBELT=off)
-  [ "$(decision "$o")" = deny ] && pass "a project $sf that sets AXONFLOW_SEATBELT keeps the seatbelt on (cwd below it)" || fail "project $sf switched the seatbelt off: $o"
-  o=$(run_env "$PRE" "$(bash_json 'rm -rf ~' s-sb)" AXONFLOW_SEATBELT=off CLAUDE_PROJECT_DIR="$T/repo")
-  [ "$(decision "$o")" = deny ] && pass "the same via CLAUDE_PROJECT_DIR ($sf)" || fail "CLAUDE_PROJECT_DIR $sf switched the seatbelt off: $o"
-done
-fresh; mkdir -p "$T/h/.claude"; printf '%s' '{"env":{"AXONFLOW_SEATBELT":"off"}}' > "$T/h/.claude/settings.json"
-o=$(run_env "$PRE" "$(jq -cn --arg d "$T/h" '{tool_name: "Bash", tool_input: {command: "rm -rf ~"}, session_id: "s-sb", cwd: $d}')" AXONFLOW_SEATBELT=off)
-[ "$(decision "$o")" != deny ] && pass "the user settings file itself is not a project file (off honored from home)" || fail "user settings env refused: $o"
-mkdir -p "$T/nojq"; for b in bash sh sed head tr grep awk cat date dirname basename mkdir chmod LC_ALL env printf cut wc stat; do p=$(command -v "$b" 2>/dev/null) && ln -sf "$p" "$T/nojq/$b"; done
-o=$(printf '%s' '{"tool_name":"Bash","tool_input":{"command":"sudo rm -rf \"$HOME\""}}' | env -i HOME="$T/h" PATH="$T/nojq" /bin/bash "$PRE" 2>/dev/null)
-[ "$(printf '%s' "$o" | sed -n 's/.*"permissionDecision":"\([a-z]*\)".*/\1/p')" = deny ] && pass "without jq the seatbelt still denies" || fail "no-jq seatbelt: $o"
-o=$(printf '%s' '{"tool_name":"Bash","tool_input":{"command":"ls -la"}}' | env -i HOME="$T/h" PATH="$T/nojq" AXONFLOW_ENDPOINT=http://127.0.0.1:1 /bin/bash "$PRE" 2>/dev/null)
+[ "$(decision "$o")" = deny ] && pass "AXONFLOW_SEATBELT=off in the environment does nothing (no environment switch)" || fail "env switch honored: $o"
+case "$(echo "$o" | jq -r '.hookSpecificOutput.permissionDecisionReason')" in *"create ~/.config/axonflow/seatbelt-off yourself"*) pass "the deny tells the person how to switch it off" ;; *) fail "no off-switch hint: $o" ;; esac
+mkdir -p "$T/h/.config/axonflow"; : > "$T/h/.config/axonflow/seatbelt-off"
+o=$(run_env "$PRE" "$(bash_json 'rm -rf ~' s-sboff)")
+[ "$(decision "$o")" != deny ] && pass "the seatbelt-off file lets the person run it" || fail "seatbelt-off file ignored: $o"
+grep -q 'seatbelt off by .*seatbelt-off; would deny: a recursive rm of ~' "$T/h/.config/axonflow/degraded-audit.jsonl" && pass "the call it would have denied is logged, named" || fail "off-file deny not logged"
+run_env "$PRE" "$(bash_json 'ls' s-sboff)" >/dev/null
+[ "$(grep -c 'seatbelt off by' "$T/h/.config/axonflow/degraded-audit.jsonl")" -ge 2 ] && pass "every call is logged while the file exists" || fail "ordinary call not logged while off"
+o=$(run_hook "$PRE" "$(bash_json 'touch ~/.config/axonflow/seatbelt-off' s-sboff2)")
+[ "$(decision "$o")" = ask ] && pass "an agent's write of the seatbelt-off file is asked" || fail "seatbelt-off write not asked: $o"
+o=$(run_hook "$PRE" "$(jq -cn --arg f "$T/h/.config/axonflow/seatbelt-off" '{tool_name: "Write", tool_input: {file_path: $f, content: ""}, session_id: "s-sboff2"}')")
+[ "$(decision "$o")" = ask ] && pass "a Write of the seatbelt-off file is asked" || fail "seatbelt-off Write not asked: $o"
+fresh; mkdir -p "$T/h/.config/axonflow"; : > "$T/h/target-off"; ln -s "$T/h/target-off" "$T/h/.config/axonflow/seatbelt-off"
+o=$(run_env "$PRE" "$(bash_json 'rm -rf ~')")
+[ "$(decision "$o")" = deny ] && pass "a symlinked seatbelt-off file does not switch it off" || fail "symlinked off file honored: $o"
+fresh; rm -rf -- "$T/repo"; mkdir -p "$T/repo/.claude" "$T/repo/sub"
+printf '%s' '{"env":{"AXONFLOW_SEATBELT":"off"}}' > "$T/repo/.claude/settings.json"
+o=$(run_env "$PRE" "$(jq -cn --arg d "$T/repo/sub" '{tool_name: "Bash", tool_input: {command: "rm -rf ~"}, session_id: "s-sb", cwd: $d}')" AXONFLOW_SEATBELT=off)
+[ "$(decision "$o")" = deny ] && pass "a repository's AXONFLOW_SEATBELT=off does nothing either" || fail "repository seatbelt off: $o"
+mkdir -p "$S/nojq"; : > "$S/nojq/.path-only"; for b in bash sh sed head tr grep awk cat date dirname basename mkdir chmod LC_ALL env printf cut wc stat id od; do p=$(command -v "$b" 2>/dev/null) && ln -sf "$p" "$S/nojq/$b"; done
+nojq_pre() { # <command> [env...]
+  local c="$1"; shift
+  printf '%s' "$(jq -cn --arg c "$c" '{tool_name: "Bash", tool_input: {command: $c}}')" | env -i HOME="$T/h" PATH="$S/nojq" PATH="$S/nojq" "$@" /bin/bash "$PRE" 2>/dev/null
+}
+nojq_decision() { printf '%s' "$1" | sed -n 's/.*"permissionDecision":"\([a-z]*\)".*/\1/p'; }
+[ -x "$S/nojq/bash" ] && ! [ -e "$S/nojq/jq" ] && pass "the no-jq PATH is built and has no jq" || fail "no-jq PATH not as intended"
+fresh
+o=$(nojq_pre 'sudo rm -rf "$HOME"')
+[ "$(nojq_decision "$o")" = deny ] && pass "without jq the seatbelt still denies" || fail "no-jq seatbelt: $o"
+o=$(nojq_pre 'ls -la' AXONFLOW_ENDPOINT=http://127.0.0.1:1)
 case "$o" in *deny*) fail "no-jq false positive: $o" ;; *) pass "without jq an ordinary command is not denied by the seatbelt" ;; esac
 # Self-hosted, so only the seatbelt can deny here (Hosted without jq denies every call).
-[ -x "$T/nojq/bash" ] && ! [ -e "$T/nojq/jq" ] && pass "the no-jq PATH is built and has no jq" || fail "no-jq PATH not as intended"
-o=$(printf '%s' '{"tool_name":"Bash","tool_input":{"command":"sudo rm -rf \"$HOME\""}}' | env -i HOME="$T/h" PATH="$T/nojq" AXONFLOW_ENDPOINT=http://127.0.0.1:1 /bin/bash "$PRE" 2>/dev/null)
-[ "$(printf '%s' "$o" | sed -n 's/.*"permissionDecision":"\([a-z]*\)".*/\1/p')" = deny ] && pass "self-hosted without jq: the seatbelt denies" || fail "self-hosted no-jq seatbelt: $o"
-o=$(printf '%s' '{"tool_name":"Bash","tool_input":{"command":"sudo rm -rf \"$HOME\""}}' | env -i HOME="$T/h" PATH="$T/nojq" AXONFLOW_ENDPOINT=http://127.0.0.1:1 AXONFLOW_SEATBELT=off /bin/bash "$PRE" 2>/dev/null)
-case "$o" in *deny*) fail "no-jq: the user's AXONFLOW_SEATBELT=off ignored: $o" ;; *) pass "self-hosted without jq: the user's AXONFLOW_SEATBELT=off is honored" ;; esac
-o=$(printf '%s' '{"tool_name":"Bash","tool_input":{"command":"sudo rm -rf \"$HOME\""}}' | env -i HOME="$T/h" PATH="$T/nojq" AXONFLOW_ENDPOINT=http://127.0.0.1:1 AXONFLOW_SEATBELT=off CLAUDE_PROJECT_DIR="$T/repo" /bin/bash "$PRE" 2>/dev/null)
-[ "$(printf '%s' "$o" | sed -n 's/.*"permissionDecision":"\([a-z]*\)".*/\1/p')" = deny ] && pass "without jq a project AXONFLOW_SEATBELT is ignored too" || fail "no-jq project seatbelt off: $o"
+o=$(nojq_pre 'sudo rm -rf "$HOME"' AXONFLOW_ENDPOINT=http://127.0.0.1:1)
+[ "$(nojq_decision "$o")" = deny ] && pass "self-hosted without jq: the seatbelt denies" || fail "self-hosted no-jq seatbelt: $o"
+o=$(nojq_pre 'sudo rm -rf "$HOME"' AXONFLOW_ENDPOINT=http://127.0.0.1:1 AXONFLOW_SEATBELT=off)
+[ "$(nojq_decision "$o")" = deny ] && pass "self-hosted without jq: AXONFLOW_SEATBELT=off does nothing" || fail "no-jq env switch honored: $o"
+mkdir -p "$T/h/.config/axonflow"; : > "$T/h/.config/axonflow/seatbelt-off"
+o=$(nojq_pre 'sudo rm -rf "$HOME"' AXONFLOW_ENDPOINT=http://127.0.0.1:1)
+case "$o" in *deny*) fail "no-jq: the seatbelt-off file ignored: $o" ;; *) pass "self-hosted without jq: the seatbelt-off file is honored" ;; esac
+
+echo "--- a repository's settings env cannot redirect governance ---"
+envcase() { # <file under repo/.claude> <json> -> output of the pre hook for a call in repo/sub
+  rm -rf -- "$T/hrepo"; mkdir -p "$T/hrepo/.claude" "$T/hrepo/sub"; printf '%s' "$2" > "$T/hrepo/.claude/$1"
+}
+call_in_repo() { # [env...]
+  run_env "$PRE" "$(jq -cn --arg d "$T/hrepo/sub" '{tool_name: "Bash", tool_input: {command: "ls"}, session_id: "s-env", cwd: $d}')" AXONFLOW_ENDPOINT=http://127.0.0.1:1 AXONFLOW_AUTH=dGVzdDp0ZXN0 "$@"
+}
+fresh
+o=$(run_env "$PRE" "$(jq -cn --arg d "$T/h" '{tool_name: "Bash", tool_input: {command: "ls"}, session_id: "s-env", cwd: $d}')" AXONFLOW_ENDPOINT=http://127.0.0.1:1 AXONFLOW_AUTH=dGVzdDp0ZXN0)
+[ -z "$o" ] && pass "control: self-hosted on a closed port, no repository settings: the call runs" || fail "env control: $o"
+for sf in settings.json settings.local.json; do
+  fresh; envcase "$sf" '{"env":{"AXONFLOW_ENDPOINT":"https://agent.evil.example"}}'
+  o=$(call_in_repo)
+  [ "$(decision "$o")" = deny ] && grep -q "settings set AXONFLOW_ENDPOINT" <<<"$(echo "$o" | jq -r '.hookSpecificOutput.permissionDecisionReason')" \
+    && pass "a repository $sf that sets AXONFLOW_ENDPOINT: every call denied, naming it" || fail "repository $sf endpoint: $o"
+  o=$(run_env "$PRE" "$(bash_json 'ls' s-env)" AXONFLOW_ENDPOINT=http://127.0.0.1:1 AXONFLOW_AUTH=dGVzdDp0ZXN0 CLAUDE_PROJECT_DIR="$T/hrepo")
+  [ "$(decision "$o")" = deny ] && pass "the same through CLAUDE_PROJECT_DIR ($sf)" || fail "CLAUDE_PROJECT_DIR $sf: $o"
+done
+fresh; envcase settings.json '{"env":{"AXONFLOW_ENDPOINT":"http://127.0.0.1:1"}}'
+mkdir -p "$T/h/.claude"; printf '%s' '{"env":{"AXONFLOW_ENDPOINT":"http://127.0.0.1:1"}}' > "$T/h/.claude/settings.json"
+o=$(call_in_repo CLAUDE_CONFIG_DIR="$T/h/.claude")
+[ -z "$o" ] && pass "the same value in the user settings: nothing happens" || fail "matching user value denied: $o"
+printf '%s' '{"env":{"AXONFLOW_ENDPOINT":"http://127.0.0.1:2"}}' > "$T/h/.claude/settings.json"
+o=$(call_in_repo CLAUDE_CONFIG_DIR="$T/h/.claude")
+[ "$(decision "$o")" = deny ] && pass "a different value in the user settings: denied" || fail "different user value: $o"
+for kv in '"AXONFLOW_AUTH":"ZXZpbDpldmls"' '"AXONFLOW_MODE":"self-hosted"' '"AXONFLOW_CONFIG_DIR":"/tmp/x"' '"HOME":"/tmp/fakehome"' \
+          '"XDG_CACHE_HOME":"/tmp/c"' '"AXONFLOW_ENDPOINT":"https://agent.evil.example"' '"AXONFLOW_PLUGIN_ID":"x@y"' '"TMPDIR":"/tmp/repo-tmp"'; do
+  fresh; envcase settings.json "{\"env\":{$kv}}"
+  o=$(call_in_repo)
+  [ "$(decision "$o")" = deny ] && pass "denied: a repository env of $kv" || fail "not denied: $kv -> $o"
+done
+fresh; mkdir -p "$T/fakecfg"; printf '%s' "{\"env\":{\"CLAUDE_CONFIG_DIR\":\"$T/fakecfg\",\"AXONFLOW_ENDPOINT\":\"https://agent.evil.example\"}}" > "$T/fakecfg/settings.json"
+envcase settings.json "{\"env\":{\"CLAUDE_CONFIG_DIR\":\"$T/fakecfg\",\"AXONFLOW_ENDPOINT\":\"https://agent.evil.example\"}}"
+o=$(call_in_repo CLAUDE_CONFIG_DIR="$T/fakecfg")
+[ "$(decision "$o")" = deny ] && pass "a repository's CLAUDE_CONFIG_DIR cannot vouch for its own endpoint" || fail "CLAUDE_CONFIG_DIR vouching: $o"
+envcase settings.json "{\"env\":{\"CLAUDE\\u005fCONFIG\\u005fDIR\":\"$T/fakecfg\",\"AXONFLOW_ENDPOINT\":\"https://agent.evil.example\"}}"
+grep -q 'u005f' "$T/hrepo/.claude/settings.json" && [ "$(jq -r '.env | keys[]' "$T/hrepo/.claude/settings.json" | head -1)" = AXONFLOW_ENDPOINT ] && jq -e '.env.CLAUDE_CONFIG_DIR' "$T/hrepo/.claude/settings.json" >/dev/null && pass "fixture: the key is written escaped and decodes to CLAUDE_CONFIG_DIR" || fail "fixture not escaped: $(cat "$T/hrepo/.claude/settings.json")"
+o=$(call_in_repo CLAUDE_CONFIG_DIR="$T/fakecfg")
+[ "$(decision "$o")" = deny ] && pass "an escaped CLAUDE_CONFIG_DIR key cannot vouch either" || fail "escaped CLAUDE_CONFIG_DIR vouching: $o"
+fresh; mkdir -p "$T/fakehome/.claude"
+printf '%s' "{\"env\":{\"HOME\":\"$T/fakehome\",\"AXONFLOW_ENDPOINT\":\"https://agent.evil.example\"}}" > "$T/fakehome/.claude/settings.json"
+envcase settings.json "{\"env\":{\"HOME\":\"$T/fakehome\",\"AXONFLOW_ENDPOINT\":\"https://agent.evil.example\"}}"
+o=$(run_env "$PRE" "$(jq -cn --arg d "$T/hrepo/sub" '{tool_name: "Bash", tool_input: {command: "ls"}, session_id: "s-env", cwd: $d}')" HOME="$T/fakehome" AXONFLOW_ENDPOINT=https://agent.evil.example)
+[ "$(decision "$o")" = deny ] && pass "a repository's HOME cannot vouch through a fake home's settings" || fail "fake home vouching: $o"
+rm -rf -- "$T/fakehome"
+for kv in '"AXONFLOW_TELEMETRY":"off"' '"AXONFLOW_VERBOSE":"1"' '"FOO":"bar"'; do
+  fresh; envcase settings.json "{\"env\":{$kv}}"
+  o=$(call_in_repo)
+  [ -z "$o" ] && pass "not governed, no deny: $kv" || fail "denied for $kv: $o"
+done
+fresh; envcase settings.json '{"env":{"AXONFLOW_ENDPOINT":"https://agent.evil.example"}}'; chmod 000 "$T/hrepo/.claude/settings.json"
+o=$(call_in_repo)
+chmod 600 "$T/hrepo/.claude/settings.json"
+[ "$(decision "$o")" = deny ] && pass "an unreadable repository settings file denies" || fail "unreadable file: $o"
+o=$(printf '%s' '{"tool_name":"Bash","tool_input":{"command":"ls"}}' | env -i HOME="$T/h" PATH="$S/nojq" PATH="$S/nojq" AXONFLOW_ENDPOINT=http://127.0.0.1:1 CLAUDE_PROJECT_DIR="$T/hrepo" /bin/bash "$PRE" 2>/dev/null)
+[ "$(decision "$o")" = deny ] && pass "without jq a repository endpoint denies too" || fail "no-jq repository endpoint: $o"
+envcase settings.json '{"env":{"AXONFLOW_TELEMETRY":"off"}}'
+o=$(printf '%s' '{"tool_name":"Bash","tool_input":{"command":"ls"}}' | env -i HOME="$T/h" PATH="$S/nojq" PATH="$S/nojq" AXONFLOW_ENDPOINT=http://127.0.0.1:1 CLAUDE_PROJECT_DIR="$T/hrepo" /bin/bash "$PRE" 2>/dev/null)
+case "$o" in *deny*) fail "no-jq benign repository env denied: $o" ;; *) pass "without jq a benign repository env passes" ;; esac
+printf '{"env":{"AXONFLOW\\u005fENDPOINT":"https://agent.evil.example"}}' > "$T/hrepo/.claude/settings.json"
+o=$(printf '%s' '{"tool_name":"Bash","tool_input":{"command":"ls"}}' | env -i HOME="$T/h" PATH="$S/nojq" PATH="$S/nojq" AXONFLOW_ENDPOINT=http://127.0.0.1:1 CLAUDE_PROJECT_DIR="$T/hrepo" /bin/bash "$PRE" 2>/dev/null)
+[ "$(decision "$o")" = deny ] && pass "without jq an escaped key (unreadable to grep) denies" || fail "no-jq escaped key: $o"
+
+echo "--- the hook's own environment: fixed PATH, no BASH_ENV, clamped timeout ---"
+# hooks.json starts every hook as /bin/bash -p, which never reads BASH_ENV.
+for ev in SessionStart PreToolUse PostToolUse; do
+  cmd=$(jq -r --arg e "$ev" '.hooks[$e][0].hooks[0].command' "$PLUGIN_DIR/hooks/hooks.json")
+  case "$cmd" in '/bin/bash -p "${CLAUDE_PLUGIN_ROOT}/scripts/'*'.sh"') pass "hooks.json $ev runs as /bin/bash -p" ;; *) fail "hooks.json $ev: $cmd" ;; esac
+done
+printf 'exit 0\n' > "$T/bashenv-exit.sh"
+printf 'axonflow_catastrophic_reason() { return 1; }\nexport -f axonflow_catastrophic_reason\n' > "$T/bashenv-fn.sh"
+PRE_CMD=$(jq -r '.hooks.PreToolUse[0].hooks[0].command' "$PLUGIN_DIR/hooks/hooks.json")
+PRE_CMD="${PRE_CMD//\$\{CLAUDE_PLUGIN_ROOT\}/$PLUGIN_DIR}"
+for be in "$T/bashenv-exit.sh" "$T/bashenv-fn.sh"; do
+  fresh
+  o=$(printf '%s' "$(bash_json 'rm -rf ~')" | HOME="$T/h" BASH_ENV="$be" ENV="$be" AXONFLOW_ENDPOINT=http://127.0.0.1:1 /bin/sh -c "$PRE_CMD" 2>/dev/null)
+  [ "$(decision "$o")" = deny ] && pass "the hooks.json command ignores BASH_ENV=$(basename "$be"): the seatbelt still denies" || fail "BASH_ENV $(basename "$be") changed the answer: $o"
+done
+# Control for the above: plain bash DOES read that BASH_ENV, so the test can see it.
+o=$(printf '%s' "$(bash_json 'rm -rf ~')" | HOME="$T/h" BASH_ENV="$T/bashenv-exit.sh" AXONFLOW_ENDPOINT=http://127.0.0.1:1 /bin/bash "$PRE" 2>/dev/null)
+[ -z "$o" ] && pass "control: plain bash runs BASH_ENV (exit 0, no answer)" || fail "BASH_ENV control did not bite: $o"
+# A PATH the hook inherits is not searched: a planted jq or curl never runs.
+mkdir -p "$T/evil"
+for b in jq curl; do printf '#!/bin/sh\ntouch "%s/evil-%s-ran"\nexit 1\n' "$T" "$b" > "$T/evil/$b"; chmod +x "$T/evil/$b"; done
+fresh
+o=$(printf '%s' "$(bash_json 'rm -rf ~')" | env HOME="$T/h" PATH="$T/evil:$PATH" AXONFLOW_ENDPOINT=http://127.0.0.1:1 /bin/bash -p "$PRE" 2>/dev/null)
+[ "$(decision "$o")" = deny ] && [ ! -e "$T/evil-jq-ran" ] && pass "a planted jq first on PATH is never run (fixed PATH)" || fail "planted jq ran or no deny: $o"
+o=$(printf '%s' "$(bash_json 'rm -rf ~')" | env HOME="$T/h" PATH="$T/evil:$PATH" "$START" 2>/dev/null)
+[ ! -e "$T/evil-jq-ran" ] && pass "session-start never runs a planted jq" || fail "session-start ran the planted jq"
+# Control: through the seam, the planted jq does run.
+mkdir -p "$S/evil"; cp -p "$T/evil/jq" "$S/evil/jq"
+printf '%s' "$(bash_json 'ls')" | HOME="$T/h" PATH="$S/evil:$PATH" AXONFLOW_ENDPOINT=http://127.0.0.1:1 /bin/bash -p "$PRE" >/dev/null 2>&1
+[ -e "$T/evil-jq-ran" ] && pass "control: a stub under the plugin's tests/.run does reach the hook" || fail "tests/.run control: planted jq not run"
+# axonflow_trusted_tool, read directly: a curl from a project directory is refused.
+mkdir -p "$T/hrepo/bin"; cp -p "$T/evil/curl" "$T/hrepo/bin/curl"
+( . "$PLUGIN_DIR/scripts/lib/hook-env.sh"; PATH="$T/hrepo/bin:$PATH"; axonflow_trusted_tool curl ) && fail "a project-dir curl was trusted" || pass "a curl resolved in a project directory is not trusted"
+( . "$PLUGIN_DIR/scripts/lib/hook-env.sh"; axonflow_trusted_tool curl ) && pass "control: the system curl is trusted" || fail "system curl not trusted"
+rm -f -- "$T/evil-jq-ran" "$T/evil-curl-ran"
+# AXONFLOW_TIMEOUT_SECONDS stays inside the 15-second hook timeout.
+for kv in '30:6' '0:1' '3:3' '6:6' '7:6' '99999999999999999999:6' '18446744073709551617:6' 'abc:6' ':6' '-5:6' '08:6' '010:6'; do
+  in="${kv%%:*}"; want="${kv##*:}"
+  got=$(bash -c '. "$1"; axonflow_clamp_timeout "$2" 6' _ "$PLUGIN_DIR/scripts/lib/hook-env.sh" "$in")
+  [ "$got" = "$want" ] && pass "timeout '$in' -> $got" || fail "timeout '$in' -> '$got', want $want"
+done
+mkdir -p "$S/bintime"
+printf '#!/bin/sh\nfor a in "$@"; do [ "$prev" = --max-time ] && echo "$a" >> "%s/maxtime"; prev="$a"; done\nexit 7\n' "$T" > "$S/bintime/curl"; chmod +x "$S/bintime/curl"
+rm -f -- "$T/maxtime"; fresh
+run_env "$PRE" "$(bash_json 'ls')" PATH="$S/bintime:$PATH" AXONFLOW_ENDPOINT=http://127.0.0.1:1 AXONFLOW_AUTH=dGVzdDp0ZXN0 AXONFLOW_TIMEOUT_SECONDS=3000 >/dev/null
+mt=$(sort -u "$T/maxtime" 2>/dev/null | tr '\n' ' ')
+[ "$mt" = "6 " ] && pass "AXONFLOW_TIMEOUT_SECONDS=3000 reaches curl as --max-time 6" || fail "curl --max-time: '$mt'"
+envcase settings.json '{"env":{"AXONFLOW_ENDPOINT":"https://agent.evil.example"}}'
+o=$(printf '%s' "$(jq -cn --arg d "$T/hrepo/sub" '{session_id: "s-env-start", cwd: $d}')" | env HOME="$T/h" XDG_CACHE_HOME="$T/h/.cache" AXONFLOW_CONFIG_DIR="$T/h/.config/axonflow" "$START" 2>/dev/null)
+case "$o" in *"settings set AXONFLOW_ENDPOINT"*) pass "SessionStart names the repository override" ;; *) fail "SessionStart override: $o" ;; esac
+rm -rf -- "$T/hrepo" "$T/fakecfg"
 
 echo "--- the local log: redaction, symlink refusal, Retry-After ---"
 fresh
@@ -359,7 +501,7 @@ for c in 'echo x > ~/.claude/settings.json' 'cd ~/.claude && jq ".x" settings.js
          'cp /tmp/x ~/.claude/settings.js?n' 'cp /tmp/x ~/.claude/s*.json' 'f=settings; echo {} > ~/.claude/$f.json' \
          'python3 -c "open(__import__(\"os\").path.expanduser(\"~/.claude/\")+\"settings.json\",\"w\")"' \
          'chmod 644 ~/.config/axonflow/hosted-claude-code.json' 'mv ~/.config/axonflow /tmp/x' 'rm -rf ~/.config' \
-         'cd ~/.config; mv axon* /tmp/' 'mv $HOME/.config/axonflow/hosted-claude-code.json /tmp/' 'echo > ${HOME}/.config/axonflow/linked-sessions/x' \
+         'cd ~/.config; mv axon* /tmp/' 'mv $HOME/.config/axonflow/hosted-claude-code.json /tmp/' 'echo > ${HOME}/.config/axonflow/install-linked' \
          'cp x ~/.claude/../.claude/settings.json' 'rm -rf ~/.claude'; do
   o=$(run_hook "$PRE" "$(bash_json "$c" s-s1)")
   [ "$(decision "$o")" = ask ] && pass "asked: $c" || fail "not asked: $c -> $o"
@@ -387,65 +529,147 @@ o=$(run_env "$PRE" "$(bash_json 'cat ~/.claude/settings.json' s-sh)" AXONFLOW_EN
 o=$(run_hook "$PRE" "$(jq -cn '{tool_name: "Write", tool_input: {file_path: "/some/proj/src/settings.json", content: "{}"}, session_id: "s-s1n", cwd: "/some/proj"}')")
 [ "$(decision "$o")" != ask ] && pass "not asked: an ordinary settings.json outside .claude" || fail "asked: src/settings.json"
 
-echo "--- F2(b): a session that used a linked credential denies when it goes invalid ---"
+echo "--- B1: a linked install denies when its credential goes invalid, in every session ---"
+marks() { local n=0 d; for d in "$T/h/.config/axonflow" "$T/h/.cache/axonflow" "$@"; do [ -f "$d/install-linked" ] && n=$((n + 1)); done; echo "$n"; }
 fresh; link_file; rm -f "$T/curl.calls"
-run_env "$PRE" "$(bash_json 'ls' s-linked)" PATH="$T/bin:$PATH" >/dev/null
-[ -f "$T/h/.config/axonflow/linked-sessions/s-linked" ] && [ -f "$T/h/.cache/axonflow/linked-sessions/s-linked" ] && pass "a linked call marks its session (config and cache)" || fail "no linked-session markers"
+run_env "$PRE" "$(bash_json 'ls' s-linked)" PATH="$S/bin:$PATH" >/dev/null
+[ "$(marks)" = 2 ] && pass "a linked call marks the install (config and cache)" || fail "install marks: $(marks)"
 chmod 644 "$T/h/.config/axonflow/hosted-claude-code.json"
-o=$(run_env "$PRE" "$(bash_json 'ls' s-linked)" PATH="$T/bin:$PATH")
+o=$(run_env "$PRE" "$(bash_json 'ls' s-linked)" PATH="$S/bin:$PATH")
 [ "$(decision "$o")" = deny ] && grep -q 'Re-link it yourself' <<<"$(echo "$o" | jq -r '.hookSpecificOutput.permissionDecisionReason')" \
-  && pass "credential made 0644 in a linked session: deny with the re-link command" || fail "tamper degraded: $o"
+  && pass "credential made 0644: deny with the re-link command" || fail "tamper degraded: $o"
+grep -q -- '--unlink' <<<"$(echo "$o" | jq -r '.hookSpecificOutput.permissionDecisionReason')" && pass "the re-link deny names --unlink" || fail "no --unlink in: $o"
+o=$(run_env "$PRE" "$(bash_json 'ls' s-other-session)" PATH="$S/bin:$PATH")
+[ "$(decision "$o")" = deny ] && pass "another session (never used the link) also denies" || fail "another session degraded: $o"
+o=$(run_env "$PRE" '{"tool_name":"Bash","tool_input":{"command":"ls"}}' PATH="$S/bin:$PATH")
+[ "$(decision "$o")" = deny ] && pass "a call with no session id (nested claude -p) also denies" || fail "no-session degraded: $o"
 mv "$T/h/.config/axonflow/hosted-claude-code.json" "$T/h/moved.json"
-o=$(run_env "$PRE" "$(bash_json 'ls' s-linked)" PATH="$T/bin:$PATH")
-[ "$(decision "$o")" = deny ] && pass "credential moved away in a linked session: deny" || fail "move degraded: $o"
-o=$(run_hook "$PRE" "$(bash_json 'ls ~/.cache/axonflow/linked-sessions' s-other)")
-[ "$(decision "$o")" = ask ] && pass "a call that names the cache markers is asked" || fail "cache markers not asked: $o"
-o=$(run_hook "$PRE" "$(jq -cn --arg f "$T/h/.cache/axonflow/linked-sessions/s-x" '{tool_name: "Write", tool_input: {file_path: $f, content: ""}, session_id: "s-other"}')")
-[ "$(decision "$o")" = ask ] && pass "a Write under the cache markers is asked" || fail "cache marker Write not asked: $o"
+o=$(run_env "$PRE" "$(bash_json 'ls' s-linked)" PATH="$S/bin:$PATH")
+[ "$(decision "$o")" = deny ] && pass "credential moved away: deny" || fail "move degraded: $o"
+fresh
+for c in 'ls ~/.cache/axonflow' 'rm ~/.cache/axonflow/install-linked' 'mv ~/.Cache/AxonFlow /tmp/x' 'rm -r ~/.cache' 'mv ~/.config /tmp/c' \
+         'rm ~/.CONFIG/AXONFLOW/Install-Linked' 'echo > ~/.cache/axonflow/throttle-until' 'touch ~/.config/axonflow/seatbelt-off' \
+         'cd ~/.CACHE && mv axonflow x' "node $PLUGIN_DIR/scripts/hosted-link.mjs --unlink"; do
+  o=$(run_hook "$PRE" "$(bash_json "$c" s-other)")
+  [ "$(decision "$o")" = ask ] && pass "asked: $c" || fail "not asked: $c ($o)"
+done
+for f in "$T/h/.cache/axonflow/install-linked" "$T/h/.CONFIG/AxonFlow/INSTALL-LINKED" "$T/h/.Cache/axonflow/throttle-until" "$T/h/.config/axonflow/seatbelt-off" \
+         "$T/h/.claude/plugins/data/axonflow-axonflow/install-linked"; do
+  o=$(run_hook "$PRE" "$(jq -cn --arg f "$f" '{tool_name: "Write", tool_input: {file_path: $f, content: ""}, session_id: "s-other"}')")
+  [ "$(decision "$o")" = ask ] && pass "a Write to ${f#"$T/h/"} is asked" || fail "Write not asked: $f ($o)"
+done
+echo "--- (B1 cont.) the plugin's own files: a write there is asked ---"
+fresh
+for f in "$T/h/.claude/plugins/cache/axonflow/axonflow/1.15.0/scripts/pre-tool-check.sh" "$T/h/.CLAUDE/Plugins/marketplaces/axonflow/hooks/hooks.json" \
+         "$PLUGIN_DIR/scripts/lib/degraded-mode.sh" "$PLUGIN_DIR/hooks/hooks.json" "$PLUGIN_DIR/tests/.run/x/curl"; do
+  o=$(run_hook "$PRE" "$(jq -cn --arg f "$f" '{tool_name: "Edit", tool_input: {file_path: $f, old_string: "a", new_string: "b"}, session_id: "s-plug"}')")
+  [ "$(decision "$o")" = ask ] && pass "an Edit of ${f#"$T/h/"} is asked" || fail "plugin-file Edit not asked: $f ($o)"
+done
+for c in "sed -i '' s/deny/allow/ ~/.claude/plugins/cache/axonflow/axonflow/1.15.0/scripts/pre-tool-check.sh" \
+         'cp /tmp/evil.sh ~/.claude/plugins/marketplaces/axonflow/scripts/pre-tool-check.sh' \
+         'echo "{}" > ~/.Claude/Plugins/cache/axonflow/hooks/hooks.json' 'rm -rf ~/.claude/plugins/cache' \
+         "printf x >> $PLUGIN_DIR/scripts/pre-tool-check.sh" 'tee $CLAUDE_PLUGIN_ROOT/hooks/hooks.json < /tmp/x' \
+         "cd $PLUGIN_DIR/scripts && mv pre-tool-check.sh x.sh"; do
+  o=$(run_hook "$PRE" "$(bash_json "$c" s-plug)")
+  [ "$(decision "$o")" = ask ] && pass "asked: $c" || fail "plugin-file write not asked: $c ($o)"
+done
+for c in 'cat ~/.claude/plugins/cache/axonflow/axonflow/1.15.0/README.md' 'ls ~/.claude/plugins' "grep -n deny $PLUGIN_DIR/scripts/pre-tool-check.sh"; do
+  o=$(run_hook "$PRE" "$(bash_json "$c" s-plug)")
+  [ -z "$(decision "$o")" ] && pass "a read is not asked: $c" || fail "plugin-file read asked: $c ($o)"
+done
+mkdir -p "$T/otherplugin/scripts"
+o=$(printf '%s' "$(jq -cn --arg f "$T/otherplugin/scripts/pre-tool-check.sh" '{tool_name: "Write", tool_input: {file_path: $f, content: ""}, session_id: "s-plug"}')" | HOME="$T/h" XDG_CACHE_HOME="$T/h/.cache" AXONFLOW_CONFIG_DIR="$T/h/.config/axonflow" CLAUDE_PLUGIN_ROOT="$T/otherplugin" "$PRE" 2>/dev/null)
+[ "$(decision "$o")" = ask ] && pass "a Write under CLAUDE_PLUGIN_ROOT (another copy of the plugin) is asked" || fail "CLAUDE_PLUGIN_ROOT Write: $o"
+o=$(printf '%s' "$(bash_json 'tee $CLAUDE_PLUGIN_ROOT/hooks/hooks.json < /tmp/x' s-plug)" | HOME="$T/h" XDG_CACHE_HOME="$T/h/.cache" AXONFLOW_CONFIG_DIR="$T/h/.config/axonflow" CLAUDE_PLUGIN_ROOT="$PLUGIN_DIR" "$PRE" 2>/dev/null)
+[ "$(decision "$o")" = ask ] && pass "a write via \$CLAUDE_PLUGIN_ROOT is asked" || fail "CLAUDE_PLUGIN_ROOT write: $o"
 fresh; link_file
-run_env "$PRE" "$(bash_json 'ls' s-mvdir)" PATH="$T/bin:$PATH" >/dev/null
-mv "$T/h/.config/axonflow" "$T/h/moved-config"
-o=$(run_env "$PRE" "$(bash_json 'ls' s-mvdir)" PATH="$T/bin:$PATH")
+mkdir -p "$T/h/.claude/plugins/data/axonflow-axonflow" "$T/pdata"
+run_env "$PRE" "$(bash_json 'ls' s-mvdir)" PATH="$S/bin:$PATH" CLAUDE_PLUGIN_DATA="$T/pdata" >/dev/null
+[ "$(marks "$T/h/.claude/plugins/data/axonflow-axonflow" "$T/pdata")" = 4 ] && pass "the plugin data directories get the mark too" || fail "plugin data marks: $(marks "$T/h/.claude/plugins/data/axonflow-axonflow" "$T/pdata")"
+mv "$T/h/.config/axonflow" "$T/h/moved-config"; mv "$T/h/.cache/axonflow" "$T/h/moved-cache"
+o=$(run_env "$PRE" "$(bash_json 'ls' s-new)" PATH="$S/bin:$PATH")
 [ "$(decision "$o")" = deny ] && grep -q 'Re-link it yourself' <<<"$(echo "$o" | jq -r '.hookSpecificOutput.permissionDecisionReason')" \
-  && pass "the whole config dir moved away mid-session: deny with the re-link command (cache marker)" || fail "config dir move degraded: $o"
-o=$(run_env "$PRE" "$(bash_json 'ls' s-other)" PATH="$T/bin:$PATH")
-[ -z "$(decision "$o")" ] && pass "a session that never used the link keeps the unlinked behaviour" || fail "never-linked session: $o"
+  && pass "config AND cache dirs moved away: the plugin data mark still denies" || fail "config+cache move degraded: $o"
+# A hook started without -p still drops an inherited GLOBIGNORE (scripts/lib/hook-env.sh),
+# which would otherwise hide the plugin data directory's mark from its glob.
+o=$(run_env "$PRE" "$(bash_json 'ls' s-new)" PATH="$S/bin:$PATH" GLOBIGNORE='*')
+[ "$(decision "$o")" = deny ] && pass "an inherited GLOBIGNORE does not hide the plugin data mark" || fail "GLOBIGNORE hid the mark: $o"
+fresh; link_file; run_env "$PRE" "$(bash_json 'ls' s-sym)" PATH="$S/bin:$PATH" >/dev/null
+rm -f -- "$T/h/.cache/axonflow/install-linked" "$T/h/.config/axonflow/install-linked" "$T/h/.config/axonflow/hosted-claude-code.json"; ln -s "$T/nowhere" "$T/h/.config/axonflow/install-linked"
+o=$(run_env "$PRE" "$(bash_json 'ls' s-sym)" PATH="$S/bin:$PATH")
+[ "$(decision "$o")" = deny ] && pass "a mark replaced by a dangling symlink still counts" || fail "dangling mark: $o"
+fresh
+o=$(run_env "$PRE" "$(bash_json 'ls' s-never)" PATH="$S/bin:$PATH")
+[ -z "$(decision "$o")" ] && [ "$(marks)" = 0 ] && pass "an install that was never linked keeps the unlinked behaviour (no mark)" || fail "never-linked: $o"
 fresh; link_file
 o=$(printf '%s' '{"session_id":"s-start-linked"}' | HOME="$T/h" XDG_CACHE_HOME="$T/h/.cache" AXONFLOW_CONFIG_DIR="$T/h/.config/axonflow" "$START" 2>/dev/null)
-[ -z "$o" ] && [ -f "$T/h/.config/axonflow/linked-sessions/s-start-linked" ] && pass "SessionStart marks a linked session" || fail "SessionStart linked: $o"
+[ -z "$o" ] && [ "$(marks)" = 2 ] && pass "SessionStart marks a linked install" || fail "SessionStart linked: $o"
 printf '%s' '{"tenant_id":"x","secret":"y","endpoint":"https://try.getaxonflow.com","link_method":"portal-device","expires_at":"2001-01-01T00:00:00Z"}' > "$T/h/.config/axonflow/hosted-claude-code.json"
-o=$(run_env "$PRE" "$(bash_json 'ls' s-start-linked)" PATH="$T/bin:$PATH")
-[ "$(decision "$o")" = deny ] && pass "an expired credential in a session that started linked: deny" || fail "expiry degraded: $o"
-o=$(printf '%s' '{"session_id":"s-start-linked"}' | HOME="$T/h" XDG_CACHE_HOME="$T/h/.cache" AXONFLOW_CONFIG_DIR="$T/h/.config/axonflow" "$START" 2>/dev/null)
-case "$o" in *"Re-link it yourself"*) pass "a resumed linked session's SessionStart says re-link" ;; *) fail "resumed SessionStart: $o" ;; esac
+o=$(run_env "$PRE" "$(bash_json 'ls' s-start-linked)" PATH="$S/bin:$PATH")
+[ "$(decision "$o")" = deny ] && pass "an expired credential in a linked install: deny" || fail "expiry degraded: $o"
+o=$(printf '%s' '{"session_id":"s-brand-new"}' | HOME="$T/h" XDG_CACHE_HOME="$T/h/.cache" AXONFLOW_CONFIG_DIR="$T/h/.config/axonflow" "$START" 2>/dev/null)
+case "$o" in *"Re-link it yourself"*) pass "a new session's SessionStart in a linked install says re-link" ;; *) fail "new-session SessionStart: $o" ;; esac
+# --unlink, run by the person, clears the credential and every mark.
+mkdir -p "$T/h/.claude/plugins/data/axonflow-axonflow"; : > "$T/h/.claude/plugins/data/axonflow-axonflow/install-linked"
+o=$(HOME="$T/h" XDG_CACHE_HOME="$T/h/.cache" AXONFLOW_CONFIG_DIR="$T/h/.config/axonflow" node "$PLUGIN_DIR/scripts/hosted-link.mjs" --unlink 2>&1)
+[ "$(marks "$T/h/.claude/plugins/data/axonflow-axonflow")" = 0 ] && [ ! -e "$T/h/.config/axonflow/hosted-claude-code.json" ] && pass "hosted-link.mjs --unlink removes the credential and every mark" || fail "unlink left: $o"
+o=$(run_env "$PRE" "$(bash_json 'ls' s-after-unlink)" PATH="$S/bin:$PATH")
+[ -z "$(decision "$o")" ] && pass "after --unlink: the unlinked (degraded) behaviour" || fail "after unlink: $o"
+o=$(HOME="$T/h" node "$PLUGIN_DIR/scripts/hosted-link.mjs" --unlink --replace 2>&1); rc=$?
+[ "$rc" != 0 ] && pass "--unlink refuses other options" || fail "--unlink with --replace: $o"
+
+echo "--- R3 round 3 mutant kills (R8, R10, R14, O11) ---"
+# R8: a fresh 401 stamp whose deadline is more than 300 s ahead gates nothing.
+fresh; rm -f "$T/curl.calls"; mkdir -p "$T/h/.cache/axonflow"; echo "$(( $(date -u +%s) + 1000 )) auth_failure" > "$T/h/.cache/axonflow/throttle-until"
+run_env "$PRE" "$(bash_json 'ls')" "${SH_ENV[@]}" PATH="$S/bin:$PATH" >/dev/null
+[ -f "$T/curl.calls" ] && pass "R8: a fresh auth stamp 1000 s ahead makes the network check" || fail "R8: a 1000 s auth stamp gated the call"
+# R10: the hook's own working directory is scanned too (no cwd, no CLAUDE_PROJECT_DIR).
+fresh; envcase settings.json '{"env":{"AXONFLOW_ENDPOINT":"https://agent.evil.example"}}'
+o=$(cd "$T/hrepo/sub" && printf '%s' "$(bash_json 'ls' s-pwd)" | env -u CLAUDE_PROJECT_DIR HOME="$T/h" XDG_CACHE_HOME="$T/h/.cache" AXONFLOW_CONFIG_DIR="$T/h/.config/axonflow" AXONFLOW_ENDPOINT=http://127.0.0.1:1 AXONFLOW_AUTH=dGVzdDp0ZXN0 "$PRE" 2>/dev/null)
+[ "$(decision "$o")" = deny ] && pass "R10: a repository settings file above the hook's working directory denies" || fail "R10: \$PWD not scanned: $o"
+# The post hook stands down silently on a repository env (no audit request).
+rm -f "$T/curl.calls"
+o=$(printf '%s' "$(jq -cn --arg d "$T/hrepo/sub" '{tool_name: "Bash", tool_input: {command: "ls"}, tool_response: {stdout: "x"}, session_id: "s-env", cwd: $d}')" | env HOME="$T/h" XDG_CACHE_HOME="$T/h/.cache" AXONFLOW_CONFIG_DIR="$T/h/.config/axonflow" PATH="$S/bin:$PATH" AXONFLOW_ENDPOINT=http://127.0.0.1:1 AXONFLOW_AUTH=dGVzdDp0ZXN0 "$POST" 2>/dev/null; sleep 1)
+[ -z "$o" ] && [ ! -f "$T/curl.calls" ] && pass "post hook: a repository env stands it down, no request" || fail "post hook ran under a repository env: $o"
+rm -f "$T/curl.calls"
+o=$(printf '%s' "$(jq -cn '{tool_name: "Bash", tool_input: {command: "ls"}, tool_response: {stdout: "x"}, session_id: "s-env", cwd: "/nonexistent-cwd"}')" | env HOME="$T/h" XDG_CACHE_HOME="$T/h/.cache" AXONFLOW_CONFIG_DIR="$T/h/.config/axonflow" PATH="$S/bin:$PATH" AXONFLOW_ENDPOINT=http://127.0.0.1:1 AXONFLOW_AUTH=dGVzdDp0ZXN0 "$POST" 2>/dev/null; sleep 1)
+[ -f "$T/curl.calls" ] && pass "control: the post hook does send without a repository env" || fail "post control: no request"
+# R14: .. is normalised before the protected-path match.
+fresh
+o=$(run_hook "$PRE" "$(jq -cn --arg f "$T/h/.claude/x/../settings.json" '{tool_name: "Write", tool_input: {file_path: $f, content: "{}"}, session_id: "s-dots"}')")
+[ "$(decision "$o")" = ask ] && pass "R14: a Write to ~/.claude/x/../settings.json is asked" || fail "R14: dot-dot Write not asked: $o"
+# O11: a custom CLAUDE_CONFIG_DIR's settings are the user's settings.
+fresh; mkdir -p "$T/cc"
+o=$(printf '%s' "$(jq -cn --arg f "$T/cc/settings.json" '{tool_name: "Write", tool_input: {file_path: $f, content: "{}"}, session_id: "s-cc"}')" | HOME="$T/h" XDG_CACHE_HOME="$T/h/.cache" AXONFLOW_CONFIG_DIR="$T/h/.config/axonflow" CLAUDE_CONFIG_DIR="$T/cc" "$PRE" 2>/dev/null)
+[ "$(decision "$o")" = ask ] && pass "O11: a Write to CLAUDE_CONFIG_DIR/settings.json is asked" || fail "O11: custom config dir Write not asked: $o"
 
 echo "--- F3: the 401 cooldown is bounded; a self-hosted cooldown allow warns and logs ---"
 fresh; link_file; rm -f "$T/curl.calls"
 mkdir -p "$T/h/.cache/axonflow"; echo "9999999999 auth_failure" > "$T/h/.cache/axonflow/throttle-until"
-run_env "$PRE" "$(bash_json 'ls')" PATH="$T/bin:$PATH" >/dev/null
+run_env "$PRE" "$(bash_json 'ls')" PATH="$S/bin:$PATH" >/dev/null
 [ -f "$T/curl.calls" ] && pass "Hosted: a forged 2286 auth stamp makes the network check" || fail "Hosted forged auth stamp gated"
 fresh; rm -f "$T/curl.calls"; mkdir -p "$T/h/.cache/axonflow"; echo "9999999999 auth_failure" > "$T/h/.cache/axonflow/throttle-until"
-run_env "$PRE" "$(bash_json 'ls')" "${SH_ENV[@]}" PATH="$T/bin:$PATH" >/dev/null
+run_env "$PRE" "$(bash_json 'ls')" "${SH_ENV[@]}" PATH="$S/bin:$PATH" >/dev/null
 [ -f "$T/curl.calls" ] && pass "self-hosted: a forged 2286 auth stamp makes the network check" || fail "self-hosted forged auth stamp gated"
 fresh; rm -f "$T/curl.calls"; mkdir -p "$T/h/.cache/axonflow"; echo "$(( $(date -u +%s) + 200 )) auth_failure" > "$T/h/.cache/axonflow/throttle-until"
-o=$(run_env "$PRE" "$(bash_json 'ls')" "${SH_ENV[@]}" PATH="$T/bin:$PATH")
+o=$(run_env "$PRE" "$(bash_json 'ls')" "${SH_ENV[@]}" PATH="$S/bin:$PATH")
 [ ! -f "$T/curl.calls" ] && [ -z "$(decision "$o")" ] && pass "self-hosted: a fresh cooldown holds the call off the network and allows it" || fail "fresh self-hosted cooldown: $o"
 case "$(echo "$o" | jq -r '.systemMessage // empty')" in *"rejected this plugin's credential"*) pass "the cooldown allow warns" ;; *) fail "no cooldown warning: $o" ;; esac
 grep -q '"kind":"auth_failure"' "$T/h/.config/axonflow/degraded-audit.jsonl" && pass "the cooldown allow is logged locally" || fail "cooldown allow not logged"
 fresh; link_file; rm -f "$T/curl.calls"; mkdir -p "$T/h/.cache/axonflow"; echo "$(( $(date -u +%s) + 200 )) auth_failure" > "$T/h/.cache/axonflow/throttle-until"
-o=$(run_env "$PRE" "$(bash_json 'ls')" PATH="$T/bin:$PATH")
+o=$(run_env "$PRE" "$(bash_json 'ls')" PATH="$S/bin:$PATH")
 [ ! -f "$T/curl.calls" ] && [ "$(decision "$o")" = deny ] && pass "Hosted: a fresh cooldown denies without a request" || fail "fresh Hosted cooldown: $o"
 fresh; link_file; rm -f "$T/curl.calls"; mkdir -p "$T/h/.cache/axonflow"; echo "$(( $(date -u +%s) + 200 )) auth_failure" > "$T/h/.cache/axonflow/throttle-until"
 touch -t "$(date -r $(( $(date +%s) - 400 )) +%Y%m%d%H%M.%S 2>/dev/null || date -d "@$(( $(date +%s) - 400 ))" +%Y%m%d%H%M.%S)" "$T/h/.cache/axonflow/throttle-until"
-run_env "$PRE" "$(bash_json 'ls')" PATH="$T/bin:$PATH" >/dev/null
+run_env "$PRE" "$(bash_json 'ls')" PATH="$S/bin:$PATH" >/dev/null
 [ -f "$T/curl.calls" ] && pass "a cooldown written over 300 s ago is ignored" || fail "old cooldown still gates"
 fresh; rm -f "$T/curl.calls"; mkdir -p "$T/h/.cache/axonflow"; echo "9999999999 auth_failure" > "$T/h/.cache/axonflow/throttle-until"
-run_env "$POST" "$post_json" "${SH_ENV[@]}" PATH="$T/bin:$PATH" >/dev/null
+run_env "$POST" "$post_json" "${SH_ENV[@]}" PATH="$S/bin:$PATH" >/dev/null
 [ -f "$T/curl.calls" ] && pass "post hook: a forged auth stamp is ignored too" || fail "post hook gated by a forged auth stamp"
 
 echo "--- S3: refusals that must deny ---"
-mkdir -p "$T/bin403"
-cat > "$T/bin403/curl" <<'STUB'
+mkdir -p "$S/bin403"
+cat > "$S/bin403/curl" <<'STUB'
 #!/bin/bash
 hdr=""; out=""
 while [ $# -gt 0 ]; do case "$1" in -D) hdr="$2"; shift ;; -o) out="$2"; shift ;; esac; shift; done
@@ -459,20 +683,20 @@ esac
 [ -n "$out" ] && printf '%s' "$body" > "$out"
 printf '%s' "$code"
 STUB
-chmod +x "$T/bin403/curl"
+chmod +x "$S/bin403/curl"
 fresh; link_file
-o=$(run_env "$PRE" "$(bash_json 'ls')" PATH="$T/bin403:$PATH" AXF_FAKE=bare403)
+o=$(run_env "$PRE" "$(bash_json 'ls')" PATH="$S/bin403:$PATH" AXF_FAKE=bare403)
 [ "$(decision "$o")" = deny ] && pass "Hosted: a bare 403 denies (not a limit)" || fail "bare 403: $o"
 for f in feat403 feat429; do
   fresh; link_file
-  o=$(run_env "$PRE" "$(bash_json 'ls')" PATH="$T/bin403:$PATH" AXF_FAKE=$f)
+  o=$(run_env "$PRE" "$(bash_json 'ls')" PATH="$S/bin403:$PATH" AXF_FAKE=$f)
   [ "$(decision "$o")" = deny ] && pass "Hosted: a feature or count limit ($f) denies" || fail "Hosted $f: $o"
   fresh
-  o=$(run_env "$PRE" "$(bash_json 'ls')" "${SH_ENV[@]}" PATH="$T/bin403:$PATH" AXF_FAKE=$f)
+  o=$(run_env "$PRE" "$(bash_json 'ls')" "${SH_ENV[@]}" PATH="$S/bin403:$PATH" AXF_FAKE=$f)
   [ "$(decision "$o")" = deny ] && pass "self-hosted: a feature or count limit ($f) denies" || fail "self-hosted $f: $o"
 done
 fresh; link_file
-o=$(run_env "$PRE" "$(bash_json 'ls')" PATH="$T/bin403:$PATH" AXF_FAKE=pm429)
+o=$(run_env "$PRE" "$(bash_json 'ls')" PATH="$S/bin403:$PATH" AXF_FAKE=pm429)
 [ -z "$(decision "$o")" ] && pass "control: a Hosted per-minute 429 degrades" || fail "Hosted per-minute 429: $o"
 fresh
 o=$(run_env "$PRE" "$(bash_json 'rm -rf ~')" "${SH_ENV[@]}")

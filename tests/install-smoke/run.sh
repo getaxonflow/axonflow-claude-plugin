@@ -67,7 +67,7 @@ for f in .claude-plugin/plugin.json .mcp.json hooks/hooks.json \
          scripts/login.sh \
          scripts/recover.sh scripts/recover-verify.sh \
          scripts/status.sh scripts/hosted-link.mjs scripts/hosted-env.sh \
-         scripts/session-start.sh scripts/lib/degraded-mode.sh; do
+         scripts/session-start.sh scripts/lib/degraded-mode.sh scripts/lib/hook-env.sh; do
   if [ -f "$STAGE_DIR/$f" ]; then pass "staged $f"
   else fail "missing $f after stage"
   fi
