@@ -23,6 +23,9 @@ T=$(mktemp -d "${TB%/}/axonflow-degraded.XXXXXX") && [ -d "$T" ] || { echo "no t
 trap 'case "$T" in "${TB%/}"/axonflow-degraded.??????) rm -rf -- "$T" ;; esac' EXIT
 
 PASS=0; FAIL=0
+# Nothing in this suite may reach a real endpoint: no telemetry ping and no
+# once-per-install version probe from any hook it runs.
+export AXONFLOW_TELEMETRY=off AXONFLOW_PLUGIN_VERSION_CHECK=off
 pass() { echo "  PASS: $1"; PASS=$((PASS + 1)); }
 fail() { echo "  FAIL: $1"; FAIL=$((FAIL + 1)); }
 
@@ -301,9 +304,7 @@ o=$(printf '%s' '{"tool_name":"Bash","tool_input":{"command":"ls -la"}}' | env -
 case "$o" in *deny*) fail "no-jq false positive: $o" ;; *) pass "without jq an ordinary command is not denied by the seatbelt" ;; esac
 
 echo "--- the local log: redaction, symlink refusal, Retry-After ---"
-fresh; link_file
-run_hook "$PRE" "$(bash_json 'curl -H "Authorization: Bearer abcdefghijklmnop" --data password=hunter2hunter2' s-red)" >/dev/null
-rm -f "$T/h/.config/axonflow/hosted-claude-code.json"
+fresh
 run_hook "$PRE" "$(bash_json 'curl -H "Authorization: Bearer abcdefghijklmnop" --data password=hunter2hunter2' s-red)" >/dev/null
 head_line=$(tail -1 "$T/h/.config/axonflow/degraded-audit.jsonl" | jq -r .statement_head)
 case "$head_line" in *abcdefghijklmnop*|*hunter2hunter2*) fail "secret kept in the log head: $head_line" ;; *REDACTED*) pass "likely secrets are redacted in the log head" ;; *) fail "log head: $head_line" ;; esac

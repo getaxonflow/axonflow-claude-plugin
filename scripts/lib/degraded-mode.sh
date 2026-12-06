@@ -331,7 +331,7 @@ axonflow_degraded_log() {
       mkdir -p "$_AXONFLOW_DEGRADED_LOG_DIR" 2>/dev/null && chmod 0700 "$_AXONFLOW_DEGRADED_LOG_DIR" 2>/dev/null
     fi
     [ -L "$AXONFLOW_DEGRADED_LOG" ] && exit 0
-    size=$(wc -c <"$AXONFLOW_DEGRADED_LOG" 2>/dev/null | tr -d ' ')
+    size=$({ wc -c <"$AXONFLOW_DEGRADED_LOG"; } 2>/dev/null | tr -d ' ')
     if [[ "$size" =~ ^[0-9]+$ ]] && [ "$size" -gt 5242880 ] && [ ! -L "$AXONFLOW_DEGRADED_LOG.1" ]; then
       mv -f "$AXONFLOW_DEGRADED_LOG" "$AXONFLOW_DEGRADED_LOG.1" 2>/dev/null
     fi
@@ -485,11 +485,11 @@ axonflow_plugin_id() {
 # Only ONE command with no separators, run as a bare `claude` (not ./claude
 # or /some/dir/claude), with this plugin's exact id, qualifies.
 axonflow_host_management_command() {
-  local tool="$1" input="$2" cmd w0 w1 w2 w3 w4 extra id
+  local tool="$1" input="$2" cmd w0 w1 w2 w3 w4 id
   [ "$tool" = "Bash" ] || return 1
   cmd=$(printf '%s' "$input" | jq -r '.command // empty' 2>/dev/null) || return 1
   case "$cmd" in *[\;\&\|\`\$\(\)\{\}\<\>\\\"\']*|*$'\n'*|*$'\r'*) return 1 ;; esac
-  read -r w0 w1 w2 w3 w4 extra <<<"$cmd"
+  read -r w0 w1 w2 w3 w4 _ <<<"$cmd"
   [ "$w0" = claude ] || return 1
   id=$(axonflow_plugin_id)
   case "$w1 $w2" in

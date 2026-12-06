@@ -48,11 +48,15 @@ probe() {
   [ "$decision" = "$expected" ] || { cat "$tmp/stdout" "$tmp/stderr" >&2; exit 1; }
 }
 
-for scenario in bare401 bare402 server500 empty200 malformed200 parse200 internal200; do
+for scenario in bare401 server500 empty200 malformed200 parse200 internal200; do
   probe "$scenario" 'https://try.getaxonflow.com' deny
 done
 probe allow200 'https://try.getaxonflow.com' ''
+# A Hosted 402 (no active plan) runs degraded with the checkout warning
+# (ruled 2026-12-07). A self-hosted 402 is unchanged.
+probe bare402 'https://try.getaxonflow.com' ''
+grep -q 'no active plan' "$tmp/stdout" || { cat "$tmp/stdout" >&2; exit 1; }
 for scenario in server500 empty200 parse200 internal200; do
   probe "$scenario" 'https://try.getaxonflow.com.evil.test' ''
 done
-printf '%s\n' 'PASS Hosted no-decision/refusal matrix; self-hosted fallback retained'
+printf '%s\n' 'PASS Hosted no-decision/refusal matrix; Hosted 402 degrades; self-hosted fallback retained'
