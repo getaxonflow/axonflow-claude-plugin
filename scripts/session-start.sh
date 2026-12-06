@@ -15,8 +15,7 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 
 INPUT=$(cat)
 SID=$(printf '%s' "$INPUT" | jq -r '.session_id // empty' 2>/dev/null | tr -d '\r\n')
-CWD=$(printf '%s' "$INPUT" | jq -r '.cwd // empty' 2>/dev/null)
-if axonflow_plugin_disabled "${CWD:-$PWD}"; then
+if axonflow_plugin_disabled; then
   exit 0
 fi
 
@@ -26,8 +25,11 @@ mode="self-hosted"
 if [ -z "${AXONFLOW_ENDPOINT:-}" ] && [ -z "${AXONFLOW_AUTH:-}" ]; then
   mode="community-saas"
 fi
-case "${AXONFLOW_ENDPOINT:-}" in
-  https://try.getaxonflow.com|https://try.getaxonflow.com/|https://try-staging.getaxonflow.com|https://try-staging.getaxonflow.com/) mode="community-saas" ;;
+# The Hosted spellings pre-tool-check.sh canonicalizes (any case, a trailing
+# dot or slash, :443).
+case "$(printf '%s' "${AXONFLOW_ENDPOINT:-}" | tr '[:upper:]' '[:lower:]')" in
+  https://try.getaxonflow.com|https://try.getaxonflow.com.|https://try.getaxonflow.com:443|https://try.getaxonflow.com.:443|https://try.getaxonflow.com/|https://try.getaxonflow.com./|https://try.getaxonflow.com:443/|https://try.getaxonflow.com.:443/) mode="community-saas" ;;
+  https://try-staging.getaxonflow.com|https://try-staging.getaxonflow.com.|https://try-staging.getaxonflow.com:443|https://try-staging.getaxonflow.com.:443|https://try-staging.getaxonflow.com/|https://try-staging.getaxonflow.com./|https://try-staging.getaxonflow.com:443/|https://try-staging.getaxonflow.com.:443/) mode="community-saas" ;;
 esac
 AXONFLOW_MODE="$mode"
 export AXONFLOW_MODE

@@ -36,6 +36,11 @@ AXONFLOW_DEGRADED_LOG="${_AXONFLOW_DEGRADED_LOG_DIR}/degraded-audit.jsonl"
 # "$HOME/*" count as the home directory.
 _axonflow_protected_target() {
   local t="$1" home="${HOME:-}"
+  # A path from /, ~ or $HOME that climbs with ".." can name anything above
+  # its start (~/../$USER is the home directory): treat it as protected.
+  case "$t" in
+    /*/..|/*/../*|"~"/..|"~"/../*|"\$HOME"/..|"\$HOME"/../*) return 0 ;;
+  esac
   while :; do
     case "$t" in
       /) break ;;
@@ -73,6 +78,8 @@ _axonflow_catastrophic_segment() {
   seg="${seg//\'/}"
   read -r -a words <<<"$seg" || true
   n=${#words[@]}
+  # \rm and rm run the same program (the backslash only skips an alias).
+  for i in "${!words[@]}"; do words[$i]="${words[$i]#\\}"; done
   i=0
   # Skip wrappers that run the next word as the command.
   local wrapper=""
@@ -80,6 +87,8 @@ _axonflow_catastrophic_segment() {
     w="${words[$i]}"
     case "$w" in
       sudo|doas|command|nohup|nice|time|exec|builtin|env|xargs|caffeinate|timeout|gtimeout) wrapper="$w"; i=$((i + 1)) ;;
+      # Shell keywords that start a command list run the next word too.
+      if|then|do|else|elif|while|until|!) i=$((i + 1)) ;;
       -*)
         [ -n "$wrapper" ] || break
         # Options that take a value: skip the value too (sudo -u root, env -u X, timeout -s KILL).
@@ -105,6 +114,8 @@ _axonflow_catastrophic_segment() {
         local j=$((i + 1))
         while [ "$j" -lt "$n" ]; do
           if [ "${words[$j]}" = "-c" ] || [[ "${words[$j]}" =~ ^-[a-z]*c$ ]]; then
+            # bash -c -- 'cmd': "--" ends the options, the command follows it.
+            if [ "${words[$((j + 1))]:-}" = "--" ]; then j=$((j + 1)); fi
             rest="${words[*]:$((j + 1))}"
             break
           fi
@@ -128,6 +139,9 @@ _axonflow_catastrophic_segment() {
           case "$w" in -*[rR]*) recursive=1 ;; esac
         elif _axonflow_protected_target "$w"; then
           target="$w"
+        elif [ -n "${_AXONFLOW_CD_PROTECTED:-}" ]; then
+          # After `cd <protected dir>`, *, . and ./* name that directory.
+          case "$w" in '*'|.|./|'./*'|'.*') target="$w (in $_AXONFLOW_CD_PROTECTED)" ;; esac
         fi
         k=$((k + 1))
       done
@@ -141,9 +155,13 @@ _axonflow_catastrophic_segment() {
       return 0
       ;;
     diskutil)
-      case "${words[$((i + 1))]:-}" in
-        eraseDisk|eraseVolume|zeroDisk|randomDisk|secureErase|partitionDisk|reformat|eraseVolume*|apfs)
-          if [ "${words[$((i + 1))]:-}" != apfs ] || [[ "${words[$((i + 2))]:-}" =~ ^(deleteContainer|deleteVolume|eraseVolume)$ ]]; then
+      # diskutil verbs are case-insensitive (erasedisk works like eraseDisk).
+      local verb sub
+      verb=$(printf '%s' "${words[$((i + 1))]:-}" | tr '[:upper:]' '[:lower:]')
+      sub=$(printf '%s' "${words[$((i + 2))]:-}" | tr '[:upper:]' '[:lower:]')
+      case "$verb" in
+        erasedisk|erasevolume|zerodisk|randomdisk|secureerase|partitiondisk|reformat|erasevolume*|apfs)
+          if [ "$verb" != apfs ] || [[ "$sub" =~ ^(deletecontainer|deletevolume|erasevolume)$ ]]; then
             printf '%s' "a disk erase (diskutil ${words[$((i + 1))]})"
             return 0
           fi
@@ -163,10 +181,16 @@ _axonflow_catastrophic_segment() {
       done
       ;;
     find)
-      local k=$((i + 1)) root_hit="" destructive=0
+      local k=$((i + 1)) root_hit="" destructive=0 filtered=0
       while [ "$k" -lt "$n" ]; do
         w="${words[$k]}"
         case "$w" in
+          # A name or path filter narrows the find to matching entries (find ~
+          # -name .DS_Store -delete), unless the pattern matches everything.
+          -name|-iname|-path|-ipath|-wholename|-iwholename|-regex|-iregex)
+            case "${words[$((k + 1))]:-}" in ''|'*'|'.*'|'*/*') ;; *) filtered=1 ;; esac
+            k=$((k + 1))
+            ;;
           -delete) destructive=1 ;;
           -exec|-execdir|-ok|-okdir) case "${words[$((k + 1))]:-}" in rm|*/rm|shred|*/shred) destructive=1 ;; esac ;;
           -*) ;;
@@ -174,7 +198,7 @@ _axonflow_catastrophic_segment() {
         esac
         k=$((k + 1))
       done
-      if [ "$destructive" = 1 ] && [ -n "$root_hit" ]; then
+      if [ "$destructive" = 1 ] && [ -n "$root_hit" ] && [ "$filtered" = 0 ]; then
         printf '%s' "a find that deletes under $root_hit"
         return 0
       fi
@@ -184,7 +208,7 @@ _axonflow_catastrophic_segment() {
 }
 
 _axonflow_catastrophic_reason_depth() {
-  local depth="$1" cmd="$2" squeezed seg
+  local depth="$1" cmd="$2" squeezed seg first arg k
   squeezed=$(printf '%s' "$cmd" | tr -d ' \t')
   case "$squeezed" in
     *':(){:|:&};:'*|*':(){:|:};:'*) printf '%s' "a fork bomb"; return 0 ;;
@@ -193,16 +217,62 @@ _axonflow_catastrophic_reason_depth() {
     printf '%s' "a raw write to a disk device"
     return 0
   fi
-  # ${HOME} would be cut apart by the brace split below: name it $HOME first.
-  cmd="${cmd//\$\{HOME\}/\$HOME}"
-  # One simple command per line: split on every separator and substitution.
+  # ${HOME}, ${HOME:?}, ${HOME:-x} ... all name the home directory: write them
+  # as $HOME before the split below cuts the braces apart.
+  cmd=$(printf '%s' "$cmd" | sed -E 's/\$\{HOME(:?[-?+=][^}]*)?\}/$HOME/g')
+  # Expand brace lists the way the shell will (~/{tmp,cache} is ~/tmp
+  # ~/cache; ~/{,x} includes ~/ itself), so a { } list is not read as a group.
+  k=0
+  while [ "$k" -lt 20 ] && [[ "$cmd" =~ ([^[:space:]{}\;\&\|]*)\{([^{}[:space:]]*,[^{}[:space:]]*)\}([^[:space:]{}\;\&\|]*) ]]; do
+    local whole="${BASH_REMATCH[0]}" pre="${BASH_REMATCH[1]}" list="${BASH_REMATCH[2]}" post="${BASH_REMATCH[3]}" item out=""
+    local IFS_SAVE="$IFS" noglob=0
+    case "$-" in *f*) noglob=1 ;; esac
+    set -f; IFS=','
+    for item in $list""; do out="$out $pre$item$post"; done
+    case "$list" in *,) out="$out $pre$post" ;; esac
+    IFS="$IFS_SAVE"; [ "$noglob" = 1 ] || set +f
+    cmd="${cmd/"$whole"/${out# }}"
+    k=$((k + 1))
+  done
+  # One simple command per line, split the way the shell will: on ; | & ( ) {
+  # } ` and newlines outside quotes; inside double quotes only a $( ), a
+  # backtick or a closing ) splits (a substitution still runs); inside single
+  # quotes nothing does. So `git commit -m "x; rm -rf ~"` stays one command.
+  _AXONFLOW_CD_PROTECTED=""
   while IFS= read -r seg; do
     [ -n "$seg" ] || continue
     if _axonflow_catastrophic_segment "$depth" "$seg"; then
       return 0
     fi
+    # Track `cd <protected>` (a bare cd goes home) for a later rm -rf *.
+    read -r first arg _ <<<"${seg//[\"\']/}"
+    case "${first#\\}" in
+      cd|pushd)
+        if [ -z "$arg" ] || _axonflow_protected_target "$arg"; then _AXONFLOW_CD_PROTECTED="${arg:-~}"
+        else _AXONFLOW_CD_PROTECTED=""; fi
+        ;;
+    esac
   done <<EOF
-$(printf '%s\n' "$cmd" | tr ';|&`(){}\r' '\n\n\n\n\n\n\n\n\n' | sed -e 's/\$$//' -e 's/^[[:space:]]*[!]//')
+$(printf '%s\n' "$cmd" | LC_ALL=C awk '
+  { line = (NR > 1 ? line "\n" : "") $0 }
+  END {
+    q = ""; out = ""; n = length(line)
+    for (i = 1; i <= n; i++) {
+      c = substr(line, i, 1)
+      if (c == "\\" && q != "'\''") { out = out c substr(line, i + 1, 1); i++; continue }
+      if (q == "'\''") { if (c == "'\''") q = ""; out = out c; continue }
+      if (q == "\"") {
+        if (c == "\"") { q = ""; out = out c; continue }
+        if (c == "`" || c == ")") { out = out "\n"; continue }
+        if (c == "$" && substr(line, i + 1, 1) == "(") { out = out "\n"; i++; continue }
+        out = out c; continue
+      }
+      if (c == "'\''" || c == "\"") { q = c; out = out c; continue }
+      if (index(";|&(){}`\r\n", c) > 0) { out = out "\n"; continue }
+      out = out c
+    }
+    print out
+  }' | sed -e 's/\$$//' -e 's/^[[:space:]]*[!]//')
 EOF
   return 1
 }
@@ -217,27 +287,62 @@ axonflow_catastrophic_reason() {
   _axonflow_catastrophic_reason_depth 0 "$cmd"
 }
 
+# axonflow_catastrophic_reason_nojq <hook_input_json>: the same check when jq
+# is missing, reading tool_name and command with sed (one-line hook JSON).
+axonflow_catastrophic_reason_nojq() {
+  local input="$1" tool cmd
+  tool=$(printf '%s' "$input" | sed -n -E 's/.*"tool_name"[[:space:]]*:[[:space:]]*"([^"]*)".*/\1/p' | head -1)
+  [ "$tool" = "Bash" ] || return 1
+  cmd=$(printf '%s' "$input" | sed -n -E 's/.*"command"[[:space:]]*:[[:space:]]*"(([^"\\]|\\.)*)".*/\1/p' | head -1)
+  [ -n "$cmd" ] || return 1
+  cmd=$(printf '%s' "$cmd" | sed -e 's/\\"/"/g' -e 's/\\\\/\\/g')
+  _axonflow_catastrophic_reason_depth 0 "$cmd"
+}
+
 # --- local audit log -------------------------------------------------------
+
+# _axonflow_redact: stdin to stdout with likely secrets replaced.
+_axonflow_redact() {
+  LC_ALL=C sed -E \
+    -e 's/-----BEGIN [A-Z ]*PRIVATE KEY-----.*/[REDACTED private key]/' \
+    -e 's/(AKIA|ASIA)[0-9A-Z]{16}/[REDACTED]/g' \
+    -e 's/(sk-|sk_live_|rk_live_|ghp_|gho_|ghs_|github_pat_|xox[abpr]-|glpat-)[A-Za-z0-9_-]{8,}/[REDACTED]/g' \
+    -e 's/([Bb]earer|[Bb]asic)[[:space:]]+[A-Za-z0-9._~+\/=-]{8,}/\1 [REDACTED]/g' \
+    -e 's/([Pp][Aa][Ss][Ss]([Ww][Oo][Rr][Dd]|[Ww][Dd])?|[Ss][Ee][Cc][Rr][Ee][Tt]|[Tt][Oo][Kk][Ee][Nn]|[Aa][Pp][Ii]_?[Kk][Ee][Yy])([^=:[:space:]]{0,20}["'"'"']?[[:space:]]*[=:][[:space:]]*)["'"'"']?[^[:space:]"'"'"']+/\1\3[REDACTED]/g'
+}
 
 # axonflow_degraded_log <kind> <detail> <tool_name> <statement> <session_id> <cwd>
 # Appends one JSON line to ~/.config/axonflow/degraded-audit.jsonl (0600,
 # directory 0700; AXONFLOW_CONFIG_DIR is honored), so calls that ran without
-# governance can be reconciled later. <kind> is unlinked, limit or seatbelt;
+# governance can be reconciled later. <kind> is unlinked, limit, seatbelt,
+# host_management or read_only (the shared vocabulary of every AxonFlow
+# plugin; read_only is a read-only tool a fail-closed deny let run);
 # <statement> is what the hook sends to check_policy: only its SHA-256 and its
-# first 500 characters are kept. Append-only: the plugin never rotates or
-# deletes this file. Never fails the hook.
+# first 500 characters are kept, with likely secrets (keys, tokens, passwords,
+# private keys) replaced by [REDACTED]. Append-only; at 5 MB the file moves to
+# degraded-audit.jsonl.1 (replacing the previous one), so it stays bounded.
+# A symlinked log is never written through. Never fails the hook.
 axonflow_degraded_log() {
-  local kind="$1" detail="$2" tool="$3" statement="$4" sid="$5" cwd="$6" line sha
+  local kind="$1" detail="$2" tool="$3" statement="$4" sid="$5" cwd="$6" line sha head size
   (
     umask 077
-    mkdir -p "$_AXONFLOW_DEGRADED_LOG_DIR" 2>/dev/null && chmod 0700 "$_AXONFLOW_DEGRADED_LOG_DIR" 2>/dev/null
+    if [ ! -d "$_AXONFLOW_DEGRADED_LOG_DIR" ]; then
+      # Only a directory this plugin creates is chmod-ed.
+      mkdir -p "$_AXONFLOW_DEGRADED_LOG_DIR" 2>/dev/null && chmod 0700 "$_AXONFLOW_DEGRADED_LOG_DIR" 2>/dev/null
+    fi
+    [ -L "$AXONFLOW_DEGRADED_LOG" ] && exit 0
+    size=$(wc -c <"$AXONFLOW_DEGRADED_LOG" 2>/dev/null | tr -d ' ')
+    if [[ "$size" =~ ^[0-9]+$ ]] && [ "$size" -gt 5242880 ] && [ ! -L "$AXONFLOW_DEGRADED_LOG.1" ]; then
+      mv -f "$AXONFLOW_DEGRADED_LOG" "$AXONFLOW_DEGRADED_LOG.1" 2>/dev/null
+    fi
     sha=$(printf '%s' "$statement" | { shasum -a 256 2>/dev/null || sha256sum 2>/dev/null; } | awk '{print $1}')
+    head=$(printf '%s' "$statement" | cut -c1-500 | head -c 2000 | _axonflow_redact)
     line=$(jq -cn \
       --arg ts "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
       --arg client "${AXONFLOW_CLIENT_HEADER:-claude-code-plugin}" \
       --arg kind "$kind" --arg detail "$detail" --arg tool "$tool" \
       --arg sid "$sid" --arg cwd "$cwd" --arg sha "$sha" \
-      --arg head "$(printf '%s' "$statement" | cut -c1-500 | head -c 2000)" \
+      --arg head "$head" \
       '{ts: $ts, client: $client, kind: $kind, detail: $detail, tool_name: $tool, session_id: $sid, cwd: $cwd, statement_sha256: $sha, statement_head: $head}' 2>/dev/null) || exit 0
     printf '%s\n' "$line" >>"$AXONFLOW_DEGRADED_LOG" 2>/dev/null
     chmod 0600 "$AXONFLOW_DEGRADED_LOG" 2>/dev/null
@@ -308,8 +413,14 @@ axonflow_limit_fact_plain() {
 
 # axonflow_limit_reset_text <limit_type> <deadline_epoch>: when it resets.
 axonflow_limit_reset_text() {
-  local type="$1" deadline="$2" now y m
+  local type="$1" deadline="$2" now y m cap
   now=$(date -u +%s)
+  # A deadline is only worded when it is plausible for its limit: at most
+  # 120 s ahead for a per-minute or rate limit, 32 days for anything else.
+  case "$type" in per_minute|rate_limited) cap=120 ;; *) cap=2764800 ;; esac
+  if [[ "$deadline" =~ ^[0-9]{1,12}$ ]] && [ "$deadline" -gt $((now + cap)) ]; then
+    deadline=""
+  fi
   if [ "$type" = monthly_governed_events ]; then
     y=$(date -u +%Y); m=$(date -u +%m); m=$((10#$m + 1))
     if [ "$m" -gt 12 ]; then m=1; y=$((y + 1)); fi
@@ -321,6 +432,18 @@ axonflow_limit_reset_text() {
   else
     printf 'the limit resets'
   fi
+}
+
+# Where a Hosted account completes payment. The server's checkout_url is an
+# API path called with POST, so the warning names the Portal instead.
+AXONFLOW_HOSTED_PORTAL_URL="https://portal.try.getaxonflow.com/hosted/start"
+
+axonflow_payment_message() {
+  printf '%s' "AxonFlow governance is OFF: this Hosted account has no active plan. Tool calls are allowed, except a local catastrophic-command check, and they are logged locally to ${AXONFLOW_DEGRADED_LOG}. To turn governance on, complete checkout in the Hosted Portal: ${AXONFLOW_HOSTED_PORTAL_URL}"
+}
+
+axonflow_payment_reminder() {
+  printf '%s' "AxonFlow governance is still OFF (no active Hosted plan). Complete checkout: ${AXONFLOW_HOSTED_PORTAL_URL}"
 }
 
 axonflow_limit_message() {
@@ -338,23 +461,10 @@ axonflow_seatbelt_reason() {
 
 # --- recovery from inside a session ----------------------------------------
 
-# axonflow_host_management_command <tool_name> <tool_input_json>: 0 when the
-# call is ONE Bash command (no separators) that runs Claude Code's own plugin
-# or MCP management (claude plugin|plugins|mcp ...). Such a command is never
-# denied and never checked, so a session can always disable or fix the plugin.
-axonflow_host_management_command() {
-  local tool="$1" input="$2" cmd w0 w1
-  [ "$tool" = "Bash" ] || return 1
-  cmd=$(printf '%s' "$input" | jq -r '.command // empty' 2>/dev/null) || return 1
-  case "$cmd" in *[\;\&\|\`\$\(\)\{\}\<\>]*|*$'\n'*|*$'\r'*) return 1 ;; esac
-  read -r w0 w1 _ <<<"$cmd"
-  case "${w0##*/}" in claude) ;; *) return 1 ;; esac
-  case "$w1" in plugin|plugins|mcp) return 0 ;; esac
-  return 1
-}
-
 # axonflow_plugin_id: this plugin's id as Claude Code names it,
-# axonflow@<marketplace> (the marketplace is read from the install path).
+# axonflow@<marketplace> (the marketplace is read from the install path:
+# .../plugins/cache/<marketplace>/<plugin>/<version>; a dev checkout is
+# axonflow@axonflow).
 axonflow_plugin_id() {
   local root market
   root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." 2>/dev/null && pwd)"
@@ -365,6 +475,59 @@ axonflow_plugin_id() {
   esac
 }
 
+# axonflow_host_management_command <tool_name> <tool_input_json>: classifies a
+# Claude Code management command so a session can always recover:
+#   prints "allow" for `claude plugin|plugins list`, `claude mcp list` and
+#     `claude plugin enable <this plugin>` (they cannot weaken governance);
+#   prints "ask" for `claude plugin disable <this plugin>`: the agent never
+#     turns governance off without a human confirming;
+#   returns 1 for anything else, which goes through the normal checks.
+# Only ONE command with no separators, run as a bare `claude` (not ./claude
+# or /some/dir/claude), with this plugin's exact id, qualifies.
+axonflow_host_management_command() {
+  local tool="$1" input="$2" cmd w0 w1 w2 w3 w4 extra id
+  [ "$tool" = "Bash" ] || return 1
+  cmd=$(printf '%s' "$input" | jq -r '.command // empty' 2>/dev/null) || return 1
+  case "$cmd" in *[\;\&\|\`\$\(\)\{\}\<\>\\\"\']*|*$'\n'*|*$'\r'*) return 1 ;; esac
+  read -r w0 w1 w2 w3 w4 extra <<<"$cmd"
+  [ "$w0" = claude ] || return 1
+  id=$(axonflow_plugin_id)
+  case "$w1 $w2" in
+    "plugin list"|"plugins list"|"mcp list")
+      [ -z "$w3" ] && { echo allow; return 0; } ;;
+    "plugin enable"|"plugins enable")
+      [ "$w3" = "$id" ] && [ -z "$w4" ] && { echo allow; return 0; } ;;
+    "plugin disable"|"plugins disable")
+      [ "$w3" = "$id" ] && [ -z "$w4" ] && { echo ask; return 0; } ;;
+  esac
+  return 1
+}
+
+# axonflow_user_settings_file: Claude Code's user-scope settings file.
+axonflow_user_settings_file() {
+  printf '%s/settings.json' "${CLAUDE_CONFIG_DIR:-$HOME/.claude}"
+}
+
+# axonflow_touches_user_settings <tool_name> <tool_input_json>: 0 when the
+# call writes (Write/Edit/NotebookEdit) or names (Bash) the user settings file
+# that can disable this plugin. Such a call is asked, never silently allowed.
+axonflow_touches_user_settings() {
+  local tool="$1" input="$2" f u
+  u=$(axonflow_user_settings_file)
+  case "$tool" in
+    Write|Edit|NotebookEdit|MultiEdit)
+      f=$(printf '%s' "$input" | jq -r '.file_path // .notebook_path // empty' 2>/dev/null)
+      [ -n "$f" ] || return 1
+      case "$f" in "~"/*) f="$HOME/${f#\~/}" ;; esac
+      [ "$f" = "$u" ] || [ "$f" = "${u%/settings.json}/settings.local.json" ]
+      ;;
+    Bash)
+      printf '%s' "$input" | jq -r '.command // empty' 2>/dev/null | LC_ALL=C grep -Eq '\.claude/settings(\.local)?\.json|CLAUDE_CONFIG_DIR'
+      ;;
+    *) return 1 ;;
+  esac
+}
+
 # --- limit stamps -------------------------------------------------------------
 
 # axonflow_throttle_deadline: the epoch deadline in the shared throttle file.
@@ -372,46 +535,50 @@ axonflow_throttle_deadline() {
   awk 'NR==1 {print $1}' "${_AXONFLOW_THROTTLE_FILE:-${XDG_CACHE_HOME:-$HOME/.cache}/axonflow/throttle-until}" 2>/dev/null
 }
 
-# axonflow_limit_stamp_gates: 0 when the active (non-auth) throttle stamp is a
-# request limit that should keep this call off the network.
-#   - per-minute and plain rate limits gate until their own short deadline;
-#   - a day- or month-long request limit gates for at most 300 s after the
-#     stamp was written, then one real check re-probes (an upgrade or a reset
-#     is seen within five minutes, and a refused re-probe is not metered);
-#   - a feature or object-count limit (active policies, HITL approvals, ...)
-#     never gates tool calls.
+# axonflow_limit_stamp_gates: 0 when the active (non-auth) throttle stamp
+# should keep this call off the network. Only a per-minute or plain rate limit
+# does, so a real per-minute back-off is not re-sent into the limiter, and only
+# for at most 120 s: from when the stamp was written AND before its own
+# deadline. Every other stamp (a day- or month-long limit, a feature or
+# object-count limit) gates nothing: each call makes the real check, and only
+# the server's answer to THAT call degrades or denies it. So a stamp written by
+# hand can hold calls off the network for two minutes at most.
 axonflow_limit_stamp_gates() {
-  local f="${_AXONFLOW_THROTTLE_FILE:-${XDG_CACHE_HOME:-$HOME/.cache}/axonflow/throttle-until}" type mtime now
+  local f="${_AXONFLOW_THROTTLE_FILE:-${XDG_CACHE_HOME:-$HOME/.cache}/axonflow/throttle-until}" type mtime now window deadline
   type=$(awk 'NR==1 {print $2}' "$f" 2>/dev/null)
   case "$type" in
-    per_minute|rate_limited) return 0 ;;
-    active_policies|hitl_approvals_window|feature_pro_only|decision_list_size) return 1 ;;
+    per_minute|rate_limited) window=120 ;;
+    *) return 1 ;;
   esac
   mtime=$(stat -f %m "$f" 2>/dev/null || stat -c %Y "$f" 2>/dev/null)
   now=$(date -u +%s)
-  [[ "$mtime" =~ ^[0-9]+$ ]] || return 0
-  [ $((now - mtime)) -le 300 ]
+  [[ "$mtime" =~ ^[0-9]+$ ]] || return 1
+  [ "$mtime" -le "$now" ] || return 1
+  [ $((now - mtime)) -le "$window" ] || return 1
+  deadline=$(awk 'NR==1 {print $1}' "$f" 2>/dev/null)
+  [[ "$deadline" =~ ^[0-9]{1,12}$ ]] && [ "$deadline" -le $((now + window)) ]
 }
 
-# axonflow_plugin_disabled <cwd>: 0 when Claude Code's settings say this
-# plugin is disabled. `claude plugin disable` writes enabledPlugins
-# "axonflow@<marketplace>": false, but a session that is already running keeps
-# its loaded hooks; reading the setting here lets a disable take effect in that
-# session at its next tool call. The most specific scope that names the plugin
-# wins: local, then project, then user.
-axonflow_plugin_disabled() {
-  local cwd="$1" key f v
-  # Installed layout: .../plugins/cache/<marketplace>/<plugin>/<version>
-  key=$(axonflow_plugin_id)
-  for f in "${cwd:+$cwd/.claude/settings.local.json}" "${cwd:+$cwd/.claude/settings.json}" "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/settings.json"; do
-    [ -n "$f" ] && [ -f "$f" ] || continue
-    v=$(jq -r --arg k "$key" '.enabledPlugins // {} | if has($k) then (.[$k] | tostring) else (to_entries | map(select(.key | startswith("axonflow@"))) | if length == 1 then (.[0].value | tostring) else "" end) end' "$f" 2>/dev/null)
-    case "$v" in
-      false) return 0 ;;
-      true) return 1 ;;
-    esac
-  done
+# axonflow_request_limit <limit_type>: 0 for a limit on request volume, the
+# only kind that degrades (in Hosted mode). A feature or object-count limit
+# keeps its deny.
+axonflow_request_limit() {
+  case "$1" in per_minute|rate_limited|daily_quota|monthly_governed_events) return 0 ;; esac
   return 1
+}
+
+# axonflow_plugin_disabled: 0 when Claude Code's USER settings disable this
+# exact plugin (enabledPlugins["axonflow@<marketplace>"] is boolean false).
+# `claude plugin disable` writes it, but a session that is already running
+# keeps its loaded hooks; reading it here lets a disable take effect at the
+# next tool call. Only the user scope counts: a project or local settings file
+# lives in a directory the agent can write and cd into, so it must not be able
+# to switch governance off.
+axonflow_plugin_disabled() {
+  local f
+  f=$(axonflow_user_settings_file)
+  [ -f "$f" ] && [ ! -L "$f" ] || return 1
+  jq -e --arg k "$(axonflow_plugin_id)" '.enabledPlugins[$k] == false' "$f" >/dev/null 2>&1
 }
 
 # axonflow_system_message <text>: one hook JSON document that shows <text> to

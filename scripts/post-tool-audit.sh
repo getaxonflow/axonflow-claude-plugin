@@ -20,7 +20,7 @@ INPUT=$(cat)
 if [ -f "$(dirname "$0")/lib/degraded-mode.sh" ]; then
   # shellcheck disable=SC1091
   . "$(dirname "$0")/lib/degraded-mode.sh"
-  if axonflow_plugin_disabled "$(printf '%s' "$INPUT" | jq -r '.cwd // empty' 2>/dev/null)"; then
+  if axonflow_plugin_disabled; then
     exit 0
   fi
 fi
@@ -79,16 +79,26 @@ axonflow_post_alert() {
   exit 0
 }
 
-# Over a Hosted request limit the call ran degraded (the PreToolUse hook warned
-# and logged it locally): send nothing, so nothing more is metered, and do not
-# tell the model to discard output it already has (operator ruling 2026-12-06).
-# A feature or object-count stamp gates nothing. The 401 pause stays silent.
+# axonflow_post_limit <limit_type>: over a Hosted request limit the call ran
+# degraded (the PreToolUse hook warned and logged it locally), so do not tell
+# the model to discard output it already has (operator ruling 2026-12-06).
+# Self-hosted and Enterprise, and a feature or object-count limit, keep the
+# alert: the output could not be checked.
+axonflow_post_limit() {
+  if [ "$AXONFLOW_MODE" = "community-saas" ] && declare -F axonflow_request_limit >/dev/null && axonflow_request_limit "$1"; then
+    exit 0
+  fi
+  axonflow_post_alert "GOVERNANCE ALERT: AxonFlow could not check this tool output (an AxonFlow usage limit was reached: ${1:-unknown}). Do not use or reference the output in your response until it can be checked."
+}
+
+# While a limit stamp holds, send nothing (so nothing more is metered). The
+# 401 pause stays silent. A stamp past its bounded window gates nothing.
 if axonflow_throttle_active; then
   if [ "$(axonflow_throttle_limit_type)" = "auth_failure" ]; then
     exit 0
   fi
   if ! declare -F axonflow_limit_stamp_gates >/dev/null || axonflow_limit_stamp_gates; then
-    exit 0
+    axonflow_post_limit "$(axonflow_throttle_limit_type)"
   fi
 fi
 
@@ -250,7 +260,7 @@ if [ -n "$OUTPUT_TEXT" ] && [ "$OUTPUT_TEXT" != "null" ]; then
   # A limit answer means the output could not be scanned: degraded, not an
   # alert (the stamp now keeps the next calls off the network).
   if axonflow_handle_envelope_response "$SCAN_HTTP" "$SCAN_BODY" "$SCAN_HEADERS"; then
-    exit 0
+    axonflow_post_limit "$(axonflow_throttle_limit_type)"
   fi
   # HTTP 401 on the scan call — invalid/expired credentials. Same throttle
   # path as pre-tool-check: stamp 5-minute cooldown + once-per-day nudge,
@@ -276,7 +286,7 @@ if [ -n "$OUTPUT_TEXT" ] && [ "$OUTPUT_TEXT" != "null" ]; then
       SCAN_HAS_DECISION=$(echo "$SCAN_RESULT" | jq -r 'if (.allowed | type) == "boolean" then "true" else "false" end' 2>/dev/null || echo "false")
       if [ "$SCAN_IS_ERROR" = "true" ] || [ "$SCAN_HAS_DECISION" != "true" ]; then
         if axonflow_handle_envelope_text "$SCAN_RESULT"; then
-          exit 0
+          axonflow_post_limit "$(axonflow_throttle_limit_type)"
         fi
         SCAN_ERROR=$(echo "$SCAN_RESULT" | jq -r '.error // empty' 2>/dev/null || echo "")
         axonflow_post_alert "GOVERNANCE ALERT: AxonFlow could not check this tool output (${SCAN_ERROR:-the AxonFlow agent returned no decision}). Do not use or reference the output in your response until it can be checked."

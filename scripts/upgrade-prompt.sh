@@ -234,7 +234,7 @@ axonflow_handle_envelope_response() {
   # monthly cap answers 429 with JSON-RPC -32043 and the limit only in the
   # X-Axonflow-Tier-Limit header; a plain 429 is a rate limit.
   if [ -z "$limit_type" ] && [ "$http_code" = "429" ]; then
-    limit_type=$(awk 'BEGIN{IGNORECASE=1} tolower($1)=="x-axonflow-tier-limit:" {gsub(/\r/,""); print $2; exit}' "$headers_file" 2>/dev/null | tr -cd 'a-z_' | cut -c1-40)
+    limit_type=$(tr '[:upper:]' '[:lower:]' <"$headers_file" 2>/dev/null | awk '$1=="x-axonflow-tier-limit:" {gsub(/\r/,""); print $2; exit}' | tr -cd 'a-z_' | cut -c1-40)
     [ -n "$limit_type" ] || limit_type="rate_limited"
   fi
   if [ -z "$limit_type" ]; then
@@ -253,7 +253,9 @@ axonflow_handle_envelope_response() {
   fi
   if [ -z "$deadline_epoch" ] && [ -f "$headers_file" ]; then
     local retry_after
-    retry_after=$(awk 'BEGIN{IGNORECASE=1} /^retry-after:/ {gsub(/\r/,""); print $2; exit}' "$headers_file" 2>/dev/null)
+    # Header names are case-insensitive; IGNORECASE is gawk-only (macOS awk
+    # ignores it), so lowercase the headers first.
+    retry_after=$(tr '[:upper:]' '[:lower:]' <"$headers_file" 2>/dev/null | awk '/^retry-after:/ {gsub(/\r/,""); print $2; exit}')
     if [ -n "$retry_after" ] && [[ "$retry_after" =~ ^[0-9]+$ ]]; then
       deadline_epoch=$(($(date -u +%s) + retry_after))
     fi
