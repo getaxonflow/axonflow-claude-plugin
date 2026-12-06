@@ -239,12 +239,27 @@ The plan is resolved by the server, not by the plugin. The on-disk registration 
 
 > **Tip:** the same information is available without spawning a shell — just ask Claude "what's my AxonFlow client ID?" (or "tenant ID" — both work) and it will call the agent-side `axonflow_get_tenant_id` MCP tool, which returns the same identifier under its original wire name, and the server-resolved tier. Other related agent-callable tools include `axonflow_list_hosted_starter_features` (the plan's limits) and `axonflow_get_cost_estimate` (the Hosted Starter LLM cost pre-flight). See [The 15 MCP tools Claude can call](#the-15-mcp-tools-claude-can-call) below.
 
-### Free-tier limits and upgrade prompts
+### When governance is degraded: unlinked, or over a limit
 
-When the plugin's hooks hit a Free-tier cap (daily governed events, active custom policies, HITL approvals in a rolling 7 days, or a Hosted Starter feature), the agent returns a structured upgrade envelope. The plugin parses it and prints its own one-line statement of the limit to stderr (never the server's upsell wording), plus a pointer to https://getaxonflow.com/pricing/ when the envelope names Hosted Starter as the upgrade — for example:
+The plugin never bricks a Claude Code session. When it cannot govern a tool call for a known reason that you can fix, the call **runs**, and the plugin says so:
+
+- **Not linked.** In Hosted mode with no linked credential (never linked, or the saved one is missing, expired or unreadable), every tool call runs without AxonFlow policy checks. A warning at session start, and on the first tool call of a session, gives the exact link command: `node "<plugin dir>/scripts/hosted-link.mjs"`.
+- **Over a limit.** When AxonFlow answers that a request limit was reached (an HTTP 429, or a limit envelope), the call runs and the warning names the limit and when it resets. A per-minute limit backs off for seconds. A daily or monthly limit is checked again every five minutes, so an upgrade or a reset is picked up quickly. While the back-off holds, the hooks send nothing, so nothing more is metered. The post hook does not ask Claude to discard output it could not check.
+
+In both cases:
+
+- The full warning shows once per session, then a short reminder every 20th call (`AXONFLOW_DEGRADED_REMINDER_EVERY`).
+- Every call that ran ungoverned is recorded locally, one JSON line each, in `~/.config/axonflow/degraded-audit.jsonl` (mode `0600`, append-only, never deleted by the plugin). Each line holds the time, the tool, the session, the SHA-256 of the command or file path and its first 500 characters, so the calls can be reconciled later.
+- A local **seatbelt** still denies a few catastrophic commands with no server involved: a recursive `rm`, `chmod` or `chown` of `/`, your home directory, `/Users` or a system directory; a disk or filesystem format; a raw write to a disk device; a fork bomb. It reads the literal command text, so it is a seatbelt, not a policy engine. It runs in every mode.
+
+Other failures still block in Hosted mode: an unreachable agent, a rejected credential, or an answer with no decision. Every such deny names the command that stops AxonFlow in the current session: `claude plugin disable axonflow@<marketplace>`. That command is never denied, and a session that is already running honours the disable at its next tool call.
+
+### Limit facts and upgrade prompts
+
+When the plugin's hooks hit a cap (daily governed events, active custom policies, HITL approvals in a rolling 7 days, or a Hosted Starter feature), the agent returns a structured upgrade envelope. The plugin parses it and prints its own one-line statement of the limit to stderr (never the server's upsell wording), plus a pointer to https://getaxonflow.com/pricing/ when the envelope names Hosted Starter as the upgrade — for example:
 
 ```
-[AxonFlow] Daily governed-event limit reached on the Free tier (limit 200). Resets at 2026-12-01T00:00:00Z.
+[AxonFlow] Daily governed-event limit reached (limit 200). Resets at 2026-12-01T00:00:00Z.
 [AxonFlow] Upgrade to Hosted Starter: https://getaxonflow.com/pricing/
 ```
 
@@ -258,7 +273,7 @@ The recommended self-hosted path is covered in [Install Step 1](#step-1-install-
 
 ### Community SaaS — for early exploration only
 
-With neither `AXONFLOW_ENDPOINT` nor `AXONFLOW_AUTH` configured, the plugin targets `try.getaxonflow.com`. An unlinked first run denies governed tools and points you to verified Hosted signup. It does not call anonymous `/api/v1/register`.
+With neither `AXONFLOW_ENDPOINT` nor `AXONFLOW_AUTH` configured, the plugin targets `try.getaxonflow.com`. An unlinked install runs tool calls ungoverned, with a warning that points you to verified Hosted signup and the link command (see [When governance is degraded](#when-governance-is-degraded-unlinked-or-over-a-limit)). It does not call anonymous `/api/v1/register`.
 
 To link this installation:
 

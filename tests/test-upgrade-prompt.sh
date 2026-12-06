@@ -218,7 +218,7 @@ test_429_daily_quota() {
   local rc=$?
 
   assert_eq "rc == 0 (envelope detected)" "0" "$rc"
-  assert_contains "stderr states the limit fact" "$(cat "$stderr_out")" "Daily governed-event limit reached on the Free tier (limit 200)"
+  assert_contains "stderr states the limit fact" "$(cat "$stderr_out")" "Daily governed-event limit reached (limit 200)"
   assert_not_contains "stderr does not echo the server's upsell wording" "$(cat "$stderr_out")" "replaces the daily limit"
   assert_contains "stderr points at the public pricing page" "$(cat "$stderr_out")" "Upgrade to Hosted Starter: https://getaxonflow.com/pricing/"
   assert_not_contains "stderr does not print the envelope buy_url" "$(cat "$stderr_out")" "example.test/hosted-starter/buy"
@@ -261,7 +261,7 @@ test_403_active_policies() {
   local rc=$?
 
   assert_eq "rc == 0 (envelope detected)" "0" "$rc"
-  assert_contains "stderr carries the active_policies fact" "$(cat "$stderr_out")" "Active custom policy limit reached on the Free tier"
+  assert_contains "stderr carries the active_policies fact" "$(cat "$stderr_out")" "Active custom policy limit reached"
 
   local tf="$cache/axonflow/throttle-until"
   assert_eq "throttle file exists despite no resets_at" "yes" "$([ -f "$tf" ] && echo yes || echo no)"
@@ -293,7 +293,7 @@ test_jsonrpc_wrapped_envelope() {
   local rc=$?
 
   assert_eq "rc == 0 (wrapped envelope detected)" "0" "$rc"
-  assert_contains "stderr carries the wrapped active_policies fact" "$(cat "$stderr_out")" "Active custom policy limit reached on the Free tier"
+  assert_contains "stderr carries the wrapped active_policies fact" "$(cat "$stderr_out")" "Active custom policy limit reached"
 
   rm -f "$body" "$headers" "$stderr_out"
 }
@@ -376,9 +376,9 @@ test_once_per_day_stamp() {
   axonflow_handle_envelope_response "429" "$body" "$headers" 2>"$stderr1"
   axonflow_handle_envelope_response "429" "$body" "$headers" 2>"$stderr2"
 
-  assert_contains "first invocation prints wording" "$(cat "$stderr1")" "Daily governed-event limit reached on the Free tier"
+  assert_contains "first invocation prints wording" "$(cat "$stderr1")" "Daily governed-event limit reached"
   assert_not_contains "second invocation suppresses wording (once-per-day)" \
-    "$(cat "$stderr2")" "Daily governed-event limit reached on the Free tier"
+    "$(cat "$stderr2")" "Daily governed-event limit reached"
 
   rm -f "$body" "$headers" "$stderr1" "$stderr2"
 }
@@ -687,7 +687,7 @@ test_envelope_not_suppressed_by_auth_stamp() {
 
   axonflow_handle_envelope_response "429" "$body" "$headers" 2>"$stderr_out"
   assert_contains "envelope wording fires despite pre-stamped auth-failure file" \
-    "$(cat "$stderr_out")" "Daily governed-event limit reached on the Free tier"
+    "$(cat "$stderr_out")" "Daily governed-event limit reached"
 
   rm -f "$body" "$headers" "$stderr_out"
 }
@@ -711,7 +711,7 @@ test_upgrade_tier_display_both_values() {
     axonflow_handle_envelope_response "429" "$body" /dev/null 2>"$stderr_out"
     rc=$?
     assert_eq "tier=$tier: envelope detected" "0" "$rc"
-    assert_contains "tier=$tier: states the limit fact" "$(cat "$stderr_out")" "Daily governed-event limit reached on the Free tier (limit 200)"
+    assert_contains "tier=$tier: states the limit fact" "$(cat "$stderr_out")" "Daily governed-event limit reached (limit 200)"
     assert_not_contains "tier=$tier: server upsell wording not printed" "$(cat "$stderr_out")" "SERVER-UPSELL"
     assert_eq "tier=$tier: no 'Pro' in the prompt" "no" "$(grep -qw 'Pro' "$stderr_out" && echo yes || echo no)"
     if [ "$tier" = "HostedStarter" ]; then
@@ -741,7 +741,7 @@ test_fallback_wording_names_hosted_starter() {
   printf '%s' '{"limit_type":"daily_quota","tier":"Free"}' >"$body"
   stderr_out=$(mktemp)
   axonflow_handle_envelope_response "429" "$body" /dev/null 2>"$stderr_out"
-  assert_contains "no upgrade object: limit fact printed" "$(cat "$stderr_out")" "Daily governed-event limit reached on the Free tier"
+  assert_contains "no upgrade object: limit fact printed" "$(cat "$stderr_out")" "Daily governed-event limit reached"
   assert_not_contains "no upgrade object: no upgrade line" "$(cat "$stderr_out")" "Upgrade"
   assert_eq "no upgrade object: no 'Pro' or price" "no" "$(grep -qE '(^|[^A-Za-z])Pro([^A-Za-z]|$)|[$][0-9]|9[.]99' "$stderr_out" && echo yes || echo no)"
   assert_eq "deny reason and post alert have no 'Pro'" "no" "$(printf '%s\n%s\n' "$AXONFLOW_LIMIT_DENY_REASON" "$AXONFLOW_LIMIT_POST_ALERT" | grep -qw 'Pro' && echo yes || echo no)"
@@ -791,7 +791,7 @@ test_older_server_envelope_prints_fact_only() {
   body=$(mktemp); mk_body_403_active_policies >"$body"
   stderr_out=$(mktemp)
   axonflow_handle_envelope_response "403" "$body" /dev/null 2>"$stderr_out"
-  assert_contains "older server: limit fact printed" "$(cat "$stderr_out")" "Active custom policy limit reached on the Free tier (limit 2)"
+  assert_contains "older server: limit fact printed" "$(cat "$stderr_out")" "Active custom policy limit reached (limit 2)"
   assert_not_contains "older server: Pro wording not printed" "$(cat "$stderr_out")" "Pro removes the cap"
   assert_not_contains "older server: no upgrade line" "$(cat "$stderr_out")" "Upgrade"
   assert_not_contains "older server: buy.stripe.com URL NOT printed" "$(cat "$stderr_out")" "buy.stripe.com"

@@ -1,5 +1,29 @@
 # Changelog
 
+## [Unreleased]
+
+The plugin no longer bricks a Claude Code session. Unlinked, or over a Hosted limit, governance degrades with a clear warning instead of denying every tool call; a local seatbelt keeps blocking catastrophic commands; and a session can always turn the plugin off from inside.
+
+### Changed
+
+- **Unlinked Hosted installs run tool calls instead of denying them.** The warning gives the exact link command (`node "<plugin dir>/scripts/hosted-link.mjs"`). It shows once per session, then a short reminder every 20th call (`AXONFLOW_DEGRADED_REMINDER_EVERY`).
+- **Over a Hosted limit, tool calls run degraded instead of being denied.** The warning names the limit and when it resets, with no tier wording (paid tenants hit these limits too). Any HTTP 429 now counts as a limit, including the Hosted monthly allowance (JSON-RPC `-32043`, limit named only in `X-Axonflow-Tier-Limit`), which the plugin did not recognise before. A per-minute limit backs off for seconds. A daily or monthly back-off is re-checked every 300 s. A feature or object-count stamp (active policies, HITL approvals) no longer gates tool calls at all.
+- **The post hook no longer tells Claude to discard output over a limit**; while the back-off holds it sends nothing, so nothing more is metered.
+- **Every fail-closed deny now names the in-session recovery command**, `claude plugin disable axonflow@<marketplace>`.
+
+### Added
+
+- **A local seatbelt** (`scripts/lib/degraded-mode.sh`) denies, in every mode and before any network call, a recursive `rm`/`chmod`/`chown` of `/`, the home directory, `/Users` or a system directory; disk and filesystem formats; raw writes to disk devices; and fork bombs. It looks through `sudo`, `env`, `xargs`, `bash -c` and `eval`, and through `;`, `&&`, `|` and command substitution.
+- **A local log of ungoverned calls**, `~/.config/axonflow/degraded-audit.jsonl` (`0600`, append-only): the time, client, kind (`unlinked`, `limit`, `seatbelt`, `host_management`), tool, session, working directory, and the SHA-256 and first 500 characters of the statement.
+- **A SessionStart hook** (`scripts/session-start.sh`) that shows the unlinked or over-limit warning when a session starts, with no network call.
+- **In-session recovery.** `claude plugin|plugins|mcp ...`, as one command with no separators, is never denied or checked (each one is logged locally). Both hooks read Claude Code's `enabledPlugins` setting, local, then project, then user scope, and stand down as soon as the plugin is disabled, even in a session that loaded them before the disable.
+
+### Tests
+
+- New `tests/test-degraded-mode.sh` (108 checks). It covers seatbelt positives and false-positive controls, which are classified only and never executed; the unlinked warning cadence and the local log; SessionStart; the escape hatch and its non-escapes; and the settings-based disable with scope precedence.
+- `tests/test-hooks.sh` adds mock legs for the Hosted monthly 429, a per-minute 429 and a plain 429, plus the re-probe of a day-long stamp and a 7-day HITL stamp that gates nothing. The existing limit legs now assert degrade, not deny.
+- `runtime-e2e/free-tier-cap-deny/` asserts the degraded posture against a live stack.
+
 ## [1.15.0] - 2026-12-01
 
 Plugin Pro is retired on the AxonFlow platform. Hosted Starter, a monthly subscription bought in the AxonFlow portal on Community SaaS, is now the only paid Hosted plan. Servers that have retired Plugin Pro serve a request carrying `X-License-Token` exactly as one without it, so the token grants nothing; this release stops sending it.

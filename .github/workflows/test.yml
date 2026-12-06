@@ -38,12 +38,17 @@ jobs:
           bash -n scripts/user-token.sh
           bash -n scripts/mcp-auth-headers.sh
           bash -n scripts/telemetry-ping.sh
+          bash -n scripts/lib/degraded-mode.sh
+          bash -n scripts/session-start.sh
 
       - name: Run hook regression tests (mock server)
         run: |
           chmod +x tests/test-hooks.sh tests/test-pep-handshake.sh scripts/*.sh
           ./tests/test-hooks.sh
           ./tests/test-pep-handshake.sh
+
+      - name: Run degraded-mode, seatbelt and in-session recovery tests
+        run: bash tests/test-degraded-mode.sh
 
       - name: Run Hosted link and credential tests
         run: bash tests/test-hosted-link.sh

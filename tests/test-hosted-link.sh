@@ -13,7 +13,9 @@ unset AXONFLOW_ENDPOINT AXONFLOW_AUTH AXONFLOW_MCP_AUTHORIZATION
 AXONFLOW_MODE=community-saas bash -c '. "$1"; test -z "${AXONFLOW_AUTH:-}"' _ "$PLUGIN_DIR/scripts/community-saas-bootstrap.sh"
 test ! -e "$HOME/.config/axonflow/try-registration.json"
 printf '%s\n' '{"tool_name":"Bash","tool_input":{"command":"echo hi"}}' | bash "$PLUGIN_DIR/scripts/pre-tool-check.sh" >"$TEST_HOME/cold.out" 2>"$TEST_HOME/cold.err"
-jq -e '.hookSpecificOutput.permissionDecision == "deny" and (.hookSpecificOutput.permissionDecisionReason | contains("https://portal.try.getaxonflow.com/hosted/start"))' "$TEST_HOME/cold.out" >/dev/null
+# A cold (unlinked) install runs degraded: no deny, and the warning names the
+# Portal and the exact link command (operator ruling 2026-12-06).
+jq -e '(.hookSpecificOutput.permissionDecision // "") != "deny" and (.systemMessage | contains("https://portal.try.getaxonflow.com/hosted/start") and contains("hosted-link.mjs"))' "$TEST_HOME/cold.out" >/dev/null
 env PATH=/nonexistent HOME="$TEST_HOME" /bin/bash "$PLUGIN_DIR/scripts/pre-tool-check.sh" </dev/null >"$TEST_HOME/no-deps.out" 2>"$TEST_HOME/no-deps.err"
 jq -e '.hookSpecificOutput.permissionDecision == "deny" and (.hookSpecificOutput.permissionDecisionReason | contains("install jq and curl"))' "$TEST_HOME/no-deps.out" >/dev/null
 
