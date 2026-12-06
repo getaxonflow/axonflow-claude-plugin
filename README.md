@@ -217,7 +217,9 @@ export AXONFLOW_ENDPOINT=https://axonflow.your-company.com
 export AXONFLOW_AUTH=$(echo -n "your-client-id:your-client-secret" | base64)
 ```
 
-Every hook invocation logs a one-line canary on stderr confirming the active mode:
+Always set `AXONFLOW_ENDPOINT` together with `AXONFLOW_AUTH`. The hooks send a credential with no endpoint to `http://localhost:8080`, but the MCP connection's URL defaults to Hosted, so the MCP connection never sends that credential: its AxonFlow MCP tools connect only once `AXONFLOW_ENDPOINT` is set.
+
+The hooks log a one-line canary on stderr confirming the active mode, on the first call of each UTC day and whenever the endpoint or mode changes (`AXONFLOW_VERBOSE=1` logs it on every call):
 
 ```
 [AxonFlow] Connected to AxonFlow at http://localhost:8080 (mode=self-hosted)

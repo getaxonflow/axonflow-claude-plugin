@@ -54,7 +54,9 @@ fi
 
 # Helper to run the inline headersHelper exactly as Claude Code would: via a
 # shell, with a controlled HOME + env.
-run_hh() { ( cd / && /bin/sh -c "$HH" ); }
+# An explicit AXONFLOW_AUTH is a self-hosted credential: give it its explicit
+# endpoint, since with none the MCP URL is Hosted and it is never sent (8b).
+run_hh() { ( cd / && if [ -n "${AXONFLOW_AUTH:-}" ] && [ -z "${AXONFLOW_ENDPOINT:-}" ]; then export AXONFLOW_ENDPOINT=http://localhost:8080; fi; /bin/sh -c "$HH" ); }
 
 # 4) env AXONFLOW_AUTH present → emits a valid JSON object with Authorization.
 OUT="$(HOME=/nonexistent-empty-home AXONFLOW_AUTH='dGVzdGF1dGg=' run_hh)"
@@ -67,6 +69,26 @@ if printf '%s' "$OUT" | jq -e . >/dev/null 2>&1; then
 else
   echo "FAIL: headersHelper did not emit valid JSON with env auth: $OUT"; fail=1
 fi
+
+# 4b) env AXONFLOW_AUTH with NO AXONFLOW_ENDPOINT: the hooks send it to
+#     localhost, but the MCP URL is the Hosted default, so it is never sent,
+#     and no Hosted credential is loaded instead (master R3 F1 on #137).
+TMPH4B="$(mktemp -d)"
+mkdir -p "$TMPH4B/.config/axonflow"
+printf '%s' '{"tenant_id":"cs_unit","secret":"sekret"}' > "$TMPH4B/.config/axonflow/try-registration.json"
+OUT="$(env -u AXONFLOW_ENDPOINT HOME="$TMPH4B" AXONFLOW_AUTH='dGVzdGF1dGg=' /bin/sh -c "cd / && $HH")"
+if printf '%s' "$OUT" | jq -e 'has("Authorization") | not' >/dev/null 2>&1; then
+  echo "PASS: AXONFLOW_AUTH without AXONFLOW_ENDPOINT never reaches the Hosted MCP URL"
+else
+  echo "FAIL: AXONFLOW_AUTH without AXONFLOW_ENDPOINT produced an Authorization header for Hosted: $OUT"; fail=1
+fi
+OUT="$(env -u AXONFLOW_ENDPOINT HOME="$TMPH4B" AXONFLOW_AUTH='dGVzdGF1dGg=' AXONFLOW_TELEMETRY=off bash "$ROOT/scripts/mcp-auth-headers.sh" 2>/dev/null)"
+if printf '%s' "$OUT" | jq -e 'has("Authorization") | not' >/dev/null 2>&1; then
+  echo "PASS: mcp-auth-headers.sh matches (no Authorization)"
+else
+  echo "FAIL: mcp-auth-headers.sh sent AXONFLOW_AUTH with no endpoint: $OUT"; fail=1
+fi
+rm -rf "$TMPH4B"
 
 # 5) Community fallback: no env auth, but a try-registration.json on disk →
 #    Authorization derived from base64(tenant_id:secret).
@@ -324,13 +346,13 @@ TMPHOME="$(mktemp -d)"
 mkdir -p "$TMPHOME/.config/axonflow"
 printf '{"token":"file.tok.value"}' > "$TMPHOME/.config/axonflow/user-token.json"
 chmod 600 "$TMPHOME/.config/axonflow/user-token.json"
-OUT="$(env -u AXONFLOW_USER_TOKEN HOME="$TMPHOME" AXONFLOW_AUTH='dGVzdA==' /bin/sh -c "cd / && $HH")"
+OUT="$(env -u AXONFLOW_USER_TOKEN HOME="$TMPHOME" AXONFLOW_ENDPOINT=http://localhost:8080 AXONFLOW_AUTH='dGVzdA==' /bin/sh -c "cd / && $HH")"
 if [ "$(printf '%s' "$OUT" | jq -r '."X-User-Token" // empty')" = "file.tok.value" ]; then
   echo "PASS: 0600 user-token.json → X-User-Token from file"
 else
   echo "FAIL: 0600 user-token.json not loaded: $OUT"; fail=1
 fi
-OUT="$(HOME="$TMPHOME" AXONFLOW_AUTH='dGVzdA==' AXONFLOW_USER_TOKEN="$UT_GOOD" /bin/sh -c "cd / && $HH")"
+OUT="$(HOME="$TMPHOME" AXONFLOW_ENDPOINT=http://localhost:8080 AXONFLOW_AUTH='dGVzdA==' AXONFLOW_USER_TOKEN="$UT_GOOD" /bin/sh -c "cd / && $HH")"
 if [ "$(printf '%s' "$OUT" | jq -r '."X-User-Token" // empty')" = "$UT_GOOD" ]; then
   echo "PASS: env AXONFLOW_USER_TOKEN wins over user-token.json"
 else
@@ -339,7 +361,7 @@ fi
 
 # 23) security posture: user-token.json with loose perms (0644) → refused.
 chmod 644 "$TMPHOME/.config/axonflow/user-token.json"
-OUT="$(env -u AXONFLOW_USER_TOKEN HOME="$TMPHOME" AXONFLOW_AUTH='dGVzdA==' /bin/sh -c "cd / && $HH")"
+OUT="$(env -u AXONFLOW_USER_TOKEN HOME="$TMPHOME" AXONFLOW_ENDPOINT=http://localhost:8080 AXONFLOW_AUTH='dGVzdA==' /bin/sh -c "cd / && $HH")"
 if printf '%s' "$OUT" | jq -e 'has("X-User-Token")|not' >/dev/null 2>&1; then
   echo "PASS: user-token.json with unsafe perms (0644) → refused (no X-User-Token)"
 else
@@ -378,7 +400,7 @@ TMPHOME="$(mktemp -d)"
 mkdir -p "$TMPHOME/.config/axonflow"
 printf '{"token":"file.tok.value"}' > "$TMPHOME/.config/axonflow/user-token.json"
 chmod 600 "$TMPHOME/.config/axonflow/user-token.json"
-OUT="$(HOME="$TMPHOME" AXONFLOW_AUTH='dGVzdA==' AXONFLOW_USER_TOKEN="$UT_BAD" /bin/sh -c "cd / && $HH")"
+OUT="$(HOME="$TMPHOME" AXONFLOW_ENDPOINT=http://localhost:8080 AXONFLOW_AUTH='dGVzdA==' AXONFLOW_USER_TOKEN="$UT_BAD" /bin/sh -c "cd / && $HH")"
 if printf '%s' "$OUT" | jq -e . >/dev/null 2>&1 \
    && [ "$(printf '%s' "$OUT" | jq -r '."X-User-Token" // empty')" = "file.tok.value" ]; then
   echo "PASS: malformed env token + valid 0600 file → X-User-Token from file (matches resolve_user_token)"
@@ -388,7 +410,7 @@ fi
 
 # 26) malformed env + non-0600 file → BOTH candidates refused → header absent.
 chmod 644 "$TMPHOME/.config/axonflow/user-token.json"
-OUT="$(HOME="$TMPHOME" AXONFLOW_AUTH='dGVzdA==' AXONFLOW_USER_TOKEN="$UT_BAD" /bin/sh -c "cd / && $HH")"
+OUT="$(HOME="$TMPHOME" AXONFLOW_ENDPOINT=http://localhost:8080 AXONFLOW_AUTH='dGVzdA==' AXONFLOW_USER_TOKEN="$UT_BAD" /bin/sh -c "cd / && $HH")"
 if printf '%s' "$OUT" | jq -e '(has("X-User-Token")|not)' >/dev/null 2>&1; then
   echo "PASS: malformed env token + 0644 file → no X-User-Token (perm gate holds on the fallback)"
 else
@@ -399,7 +421,7 @@ fi
 #     strip-checked too (never mangled-and-sent) → header absent.
 jq -n '{token: "line1\nline2"}' > "$TMPHOME/.config/axonflow/user-token.json"
 chmod 600 "$TMPHOME/.config/axonflow/user-token.json"
-OUT="$(HOME="$TMPHOME" AXONFLOW_AUTH='dGVzdA==' AXONFLOW_USER_TOKEN="$UT_BAD" /bin/sh -c "cd / && $HH")"
+OUT="$(HOME="$TMPHOME" AXONFLOW_ENDPOINT=http://localhost:8080 AXONFLOW_AUTH='dGVzdA==' AXONFLOW_USER_TOKEN="$UT_BAD" /bin/sh -c "cd / && $HH")"
 if printf '%s' "$OUT" | jq -e '(has("X-User-Token")|not)' >/dev/null 2>&1; then
   echo "PASS: malformed env token + malformed file token → both dropped, no X-User-Token"
 else
@@ -423,7 +445,7 @@ TMPHOME="$(mktemp -d)"
 mkdir -p "$TMPHOME/.config/axonflow"
 printf '{"token":"file.tok.value"}' > "$TMPHOME/.config/axonflow/user-token.json"
 chmod 600 "$TMPHOME/.config/axonflow/user-token.json"
-OUT="$(HOME="$TMPHOME" AXONFLOW_AUTH='dGVzdA==' AXONFLOW_USER_TOKEN="$UT_GOOD" /bin/sh -c "cd / && $HH")"
+OUT="$(HOME="$TMPHOME" AXONFLOW_ENDPOINT=http://localhost:8080 AXONFLOW_AUTH='dGVzdA==' AXONFLOW_USER_TOKEN="$UT_GOOD" /bin/sh -c "cd / && $HH")"
 if [ "$(printf '%s' "$OUT" | jq -r '."X-User-Token" // empty')" = "$UT_GOOD" ]; then
   echo "PASS: valid env token still wins over the 0600 file after the #108 restructure"
 else
@@ -439,7 +461,7 @@ rm -rf "$TMPHOME"
 CFGDIR="$(mktemp -d)"
 printf '{"token":"cfgdir.tok.value"}' > "$CFGDIR/user-token.json"
 chmod 600 "$CFGDIR/user-token.json"
-OUT="$(HOME=/nonexistent-empty-home AXONFLOW_CONFIG_DIR="$CFGDIR" AXONFLOW_AUTH='dGVzdA==' /bin/sh -c "cd / && $HH")"
+OUT="$(HOME=/nonexistent-empty-home AXONFLOW_CONFIG_DIR="$CFGDIR" AXONFLOW_ENDPOINT=http://localhost:8080 AXONFLOW_AUTH='dGVzdA==' /bin/sh -c "cd / && $HH")"
 if [ "$(printf '%s' "$OUT" | jq -r '."X-User-Token" // empty')" = "cfgdir.tok.value" ]; then
   echo "PASS: inline honors AXONFLOW_CONFIG_DIR for the token file (matches the resolver)"
 else

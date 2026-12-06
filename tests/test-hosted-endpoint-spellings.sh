@@ -22,7 +22,7 @@ if [ "$(PATH="$tmp/bin:$PATH" command -v curl)" != "$tmp/bin/curl" ]; then
   echo "FAIL: the curl shim does not resolve first; refusing to probe real Hosted hosts" >&2
   exit 1
 fi
-printf '%s\n' '{"tenant_id":"cs_12345678-1234-1234-1234-123456789abc","secret":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","expires_at":"2099-01-01T00:00:00Z","endpoint":"https://try.getaxonflow.com"}' > "$tmp/config/hosted-claude-code.json"
+printf '%s\n' '{"tenant_id":"cs_12345678-1234-1234-1234-123456789abc","secret":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","expires_at":"2099-01-01T00:00:00Z","endpoint":"https://try.getaxonflow.com","link_method":"portal-device"}' > "$tmp/config/hosted-claude-code.json"
 chmod 700 "$tmp/config"
 chmod 600 "$tmp/config/hosted-claude-code.json"
 

@@ -6,7 +6,7 @@ hook_shell=${AXONFLOW_TEST_BASH:-bash}
 tmp=$(mktemp -d -t axonflow-hosted-decision.XXXXXX)
 trap 'rm -rf "$tmp"' EXIT
 mkdir -p "$tmp/bin" "$tmp/config" "$tmp/cache"
-printf '%s\n' '{"tenant_id":"cs_12345678-1234-1234-1234-123456789abc","secret":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","expires_at":"2099-01-01T00:00:00Z","endpoint":"https://try.getaxonflow.com"}' > "$tmp/config/hosted-claude-code.json"
+printf '%s\n' '{"tenant_id":"cs_12345678-1234-1234-1234-123456789abc","secret":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","expires_at":"2099-01-01T00:00:00Z","endpoint":"https://try.getaxonflow.com","link_method":"portal-device"}' > "$tmp/config/hosted-claude-code.json"
 chmod 700 "$tmp/config"
 chmod 600 "$tmp/config/hosted-claude-code.json"
 cat > "$tmp/bin/curl" <<'FAKE_CURL'
