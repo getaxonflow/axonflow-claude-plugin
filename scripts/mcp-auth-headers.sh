@@ -14,13 +14,27 @@
 # tests/test-mcp-headers.sh pins the inline's behavior.
 #
 # Resolution order (ADR-048):
-#   1. AXONFLOW_AUTH already exported by the user → use it (self-hosted /
-#      enterprise / explicit credential).
-#   2. No explicit AXONFLOW_AUTH and no AXONFLOW_ENDPOINT → load an
-#      existing protected legacy Hosted credential. A plugin-specific link
-#      needs hosted-env.sh so MCP and hooks share the same endpoint and auth.
+#   1. AXONFLOW_AUTH already exported by the user, with AXONFLOW_ENDPOINT set
+#      → use it (self-hosted / enterprise / explicit credential). With
+#      AXONFLOW_ENDPOINT UNSET the MCP URL is the Hosted default, while the
+#      hooks send that credential to localhost: it is never sent to Hosted,
+#      and no Authorization header is emitted (set AXONFLOW_ENDPOINT).
+#   2. No explicit AXONFLOW_AUTH, and the MCP URL is the default Hosted
+#      origin (AXONFLOW_ENDPOINT unset or https://try.getaxonflow.com) → load
+#      this plugin's linked credential (hosted-claude-code.json, which must
+#      name that same endpoint), else the legacy shared registration. A link to
+#      any other endpoint still needs hosted-env.sh, so the credential never
+#      reaches a URL it was not issued for.
 #   3. No credential → emit no Authorization header. The user must complete
 #      verified signup and device linking before using Hosted governance.
+
+# An explicit credential with no explicit endpoint belongs to a self-hosted
+# agent on localhost (the hooks' default); the MCP URL is the Hosted origin, so
+# that credential must not go there, and no Hosted credential is loaded either.
+MCP_NO_AUTH=0
+if [ -z "${AXONFLOW_ENDPOINT:-}" ] && [ -n "${AXONFLOW_AUTH:-}" ]; then
+  MCP_NO_AUTH=1
+fi
 
 # When this script is invoked by Claude Code's headersHelper, AXONFLOW_MODE
 # is not yet set; resolve it the same way pre-tool-check.sh does so the
@@ -38,11 +52,18 @@ if [ -z "${AXONFLOW_MODE:-}" ]; then
 fi
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
-# This reference helper does not set the MCP endpoint from a linked file.
-# Load linked auth only when hosted-env.sh exported the matching endpoint.
-export AXONFLOW_MCP_HEADERS_HELPER=1
-# shellcheck disable=SC1091
-. "${SCRIPT_DIR}/community-saas-bootstrap.sh"
+# .mcp.json's URL defaults to the Hosted origin, so the linked credential is
+# loaded for it (community-saas-bootstrap.sh still checks the file's endpoint).
+# For any other endpoint the linked file is skipped here: hosted-env.sh
+# exports the matching endpoint and credential together.
+case "${AXONFLOW_ENDPOINT%/}" in
+  ""|https://try.getaxonflow.com) ;;
+  *) export AXONFLOW_MCP_HEADERS_HELPER=1 ;;
+esac
+if [ "$MCP_NO_AUTH" = 0 ]; then
+  # shellcheck disable=SC1091
+  . "${SCRIPT_DIR}/community-saas-bootstrap.sh"
+fi
 
 # The retired Plugin Pro licence token is NOT sent. AXONFLOW_LICENSE_TOKEN and
 # ~/.config/axonflow/license-token.json are ignored: the platform no longer
@@ -87,6 +108,9 @@ resolve_user_identity
 resolve_user_token
 
 AUTH="${AXONFLOW_AUTH:-}"
+if [ "$MCP_NO_AUTH" = 1 ]; then
+  AUTH=""
+fi
 CLIENT_HEADER="${AXONFLOW_CLIENT_HEADER}"
 USER_EMAIL="${AXONFLOW_USER_EMAIL_RESOLVED:-}"
 USER_TOKEN="${AXONFLOW_USER_TOKEN:-}"

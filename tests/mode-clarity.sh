@@ -141,6 +141,28 @@ for i in "${!SCENARIO_NAMES[@]}"; do
   fi
 done
 
+# Cadence: in ONE HOME the canary prints once per UTC day per (endpoint,
+# mode), every call with AXONFLOW_VERBOSE=1, and again when the endpoint moves.
+canary_in() {
+  local home="$1"; shift
+  env -i HOME="$home" PATH="$PATH" AXONFLOW_TELEMETRY=off "$@" bash "$PRE_TOOL" </dev/null 2>&1 >/dev/null \
+    | grep -c "^\[AxonFlow\] Connected to AxonFlow at" || true
+}
+cadence_home=$(mktemp -d)
+cadence="$(canary_in "$cadence_home" AXONFLOW_ENDPOINT=http://localhost:1)"
+cadence="$cadence $(canary_in "$cadence_home" AXONFLOW_ENDPOINT=http://localhost:1)"
+cadence="$cadence $(canary_in "$cadence_home" AXONFLOW_ENDPOINT=http://localhost:1 AXONFLOW_VERBOSE=1)"
+cadence="$cadence $(canary_in "$cadence_home" AXONFLOW_ENDPOINT=http://localhost:2)"
+cadence="$cadence $(canary_in "$cadence_home" AXONFLOW_ENDPOINT=http://localhost:1)"
+rm -rf "$cadence_home"
+if [ "$cadence" = "1 0 1 1 1" ]; then
+  echo "PASS [cadence]: once per day per endpoint, every call when verbose"
+  PASSED=$((PASSED + 1))
+else
+  echo "FAIL [cadence]: canary counts were '$cadence', expected '1 0 1 1 1'" >&2
+  FAILED=$((FAILED + 1))
+fi
+
 echo ""
 echo "mode-clarity: $PASSED passed, $FAILED failed"
 [ "$FAILED" -eq 0 ]

@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
-# Source this in the shell that launches Claude Code. The hook can load the saved
-# credential itself; Claude Code's static MCP header expansion needs exported env.
+# Needed only for a link to a NON-default endpoint (hosted-link.mjs --endpoint).
+# For the default Hosted origin the hooks and .mcp.json read the saved
+# credential themselves. Source this in the shell that launches Claude Code:
+# Claude Code's MCP URL expansion needs the endpoint exported.
 
 if [ "${BASH_SOURCE[0]}" = "$0" ]; then
   echo "[AxonFlow] Source this file before launching Claude Code: source scripts/hosted-env.sh" >&2

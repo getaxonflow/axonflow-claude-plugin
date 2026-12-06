@@ -43,6 +43,19 @@ saved_endpoint=$(jq -r '.endpoint // empty' "$REGISTRATION_FILE" 2>/dev/null)
 if [ -z "$tenant_id" ] || [ -z "$secret" ] || [ -z "$expires_at" ]; then
   return 0 2>/dev/null || exit 0
 fi
+# This plugin's own link must name the Hosted origin and come from the Portal
+# device flow, exactly as .mcp.json's inline helper requires. The legacy shared
+# registration may predate both fields.
+if [ "$REGISTRATION_FILE" = "$LINKED_FILE" ]; then
+  if [ "$(jq -r '.link_method // empty' "$REGISTRATION_FILE" 2>/dev/null)" != "portal-device" ] || [ "$saved_endpoint" != "https://try.getaxonflow.com" ]; then
+    if [ -n "$saved_endpoint" ] && [ "$saved_endpoint" != "https://try.getaxonflow.com" ]; then
+      echo "[AxonFlow] Linked credential targets another endpoint. Source scripts/hosted-env.sh before launching Claude Code." >&2
+    else
+      echo "[AxonFlow] $REGISTRATION_FILE is not a Portal device link for https://try.getaxonflow.com; refusing to use it. Re-link with scripts/hosted-link.mjs." >&2
+    fi
+    return 0 2>/dev/null || exit 0
+  fi
+fi
 if [ -n "$saved_endpoint" ] && [ "$saved_endpoint" != "https://try.getaxonflow.com" ]; then
   echo "[AxonFlow] Linked credential targets another endpoint. Source scripts/hosted-env.sh before launching Claude Code." >&2
   return 0 2>/dev/null || exit 0

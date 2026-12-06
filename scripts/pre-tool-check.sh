@@ -127,8 +127,20 @@ export AXONFLOW_MODE
 # Mode-clarity canary on stderr (NEVER stdout — stdout is the hook protocol).
 # CI's mode-clarity gate parses this line and asserts it matches the actual
 # outbound destination. Users can never be misled about which AxonFlow they're
-# talking to.
-echo "[AxonFlow] Connected to AxonFlow at ${ENDPOINT} (mode=${AXONFLOW_MODE})" >&2
+# talking to. It prints on the first call of each UTC day for each
+# (endpoint, mode) pair, and again whenever either changes, so a fresh HOME
+# always sees it once; AXONFLOW_VERBOSE=1 prints it on every call.
+CANARY_LINE="[AxonFlow] Connected to AxonFlow at ${ENDPOINT} (mode=${AXONFLOW_MODE})"
+CANARY_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/axonflow"
+CANARY_KEY="$(date -u +%Y-%m-%d) ${ENDPOINT} ${AXONFLOW_MODE}"
+CANARY_STAMP="${CANARY_DIR}/claude-code-plugin-canary-shown"
+if [ "${AXONFLOW_VERBOSE:-0}" = "1" ] || [ "$(cat "$CANARY_STAMP" 2>/dev/null)" != "$CANARY_KEY" ]; then
+  echo "$CANARY_LINE" >&2
+  if mkdir -p "$CANARY_DIR" 2>/dev/null; then
+    chmod 0700 "$CANARY_DIR" 2>/dev/null
+    (umask 077 && printf '%s\n' "$CANARY_KEY" > "$CANARY_STAMP") 2>/dev/null
+  fi
+fi
 
 # Load an existing protected Hosted credential. Fresh installations must
 # complete Portal verification and explicit device linking first.
