@@ -533,7 +533,8 @@ else
         XDG_CACHE_HOME="$TMP_CACHE_401" "$PRE_HOOK" 2>/dev/null)
     EXIT_CODE=$?
     assert_eq "Exit code is 0 (fall-open)" "0" "$EXIT_CODE"
-    assert_empty "No deny output (auth-storm throttle path runs)" "$OUTPUT"
+    assert_not_contains "No deny (auth-storm throttle path runs)" "$OUTPUT" '"deny"'
+    assert_contains "Self-hosted 401: the call runs with the warning" "$OUTPUT" "rejected this plugin's credential (HTTP 401)"
     assert_file_exists "throttle-until IS stamped on plain 401" \
         "$TMP_CACHE_401/axonflow/throttle-until"
     rm -rf "$TMP_CACHE_401"
@@ -713,17 +714,30 @@ else
 fi
 
 echo ""
-echo "--- PreToolUse: auth_failure throttle active → allow (unchanged) ---"
+echo "--- PreToolUse: auth_failure cooldown: bounded; self-hosted runs with a warning ---"
 if [ "${1:-}" = "--live" ]; then
     echo "  SKIP: mock-only trigger"
     ((PASS++)) || true
 else
     TMP_CAP=$(mktemp -d -t axonflow-authhr.XXXXXX)
     mkdir -p "$TMP_CAP/axonflow"
-    echo "$(( $(date -u +%s) + 600 )) auth_failure" > "$TMP_CAP/axonflow/throttle-until"
-    OUTPUT=$(echo '{"tool_name":"Bash","tool_input":{"command":"echo hi"}}' | XDG_CACHE_HOME="$TMP_CAP" "$PRE_HOOK" 2>/dev/null)
+    # A fresh cooldown: BLOCKED would be denied by the mock, so an allow with
+    # the warning proves no request was sent.
+    echo "$(( $(date -u +%s) + 200 )) auth_failure" > "$TMP_CAP/axonflow/throttle-until"
+    OUTPUT=$(echo '{"tool_name":"Bash","tool_input":{"command":"BLOCKED echo hi"}}' | XDG_CACHE_HOME="$TMP_CAP" AXONFLOW_CONFIG_DIR="$TMP_CAP/config" "$PRE_HOOK" 2>/dev/null)
     assert_eq "Exit code is 0" "0" "$?"
-    assert_empty "No deny during the 401 pause" "$OUTPUT"
+    assert_not_contains "No deny during the 401 pause" "$OUTPUT" '"deny"'
+    assert_contains "The 401 pause warns" "$OUTPUT" "rejected this plugin's credential"
+    assert_contains "The 401 pause is logged locally" "$(cat "$TMP_CAP/config/degraded-audit.jsonl" 2>/dev/null)" '"kind":"auth_failure"'
+    # A forged stamp ("9999999999 auth_failure") is ignored: the mock's deny arrives.
+    echo "9999999999 auth_failure" > "$TMP_CAP/axonflow/throttle-until"
+    OUTPUT=$(echo '{"tool_name":"Bash","tool_input":{"command":"BLOCKED echo hi"}}' | XDG_CACHE_HOME="$TMP_CAP" AXONFLOW_CONFIG_DIR="$TMP_CAP/config" "$PRE_HOOK" 2>/dev/null)
+    assert_contains "Self-hosted: a forged 2286 auth stamp makes the real check" "$OUTPUT" "Test policy violation"
+    OUTPUT=$(hosted_hook "$PRE_HOOK" '{"tool_name":"Bash","tool_input":{"command":"BLOCKED echo hi"}}' "$TMP_CAP")
+    assert_contains "Hosted: a forged 2286 auth stamp makes the real check" "$OUTPUT" "Test policy violation"
+    echo "$(( $(date -u +%s) + 200 )) auth_failure" > "$TMP_CAP/axonflow/throttle-until"
+    OUTPUT=$(hosted_hook "$PRE_HOOK" '{"tool_name":"Bash","tool_input":{"command":"echo hi"}}' "$TMP_CAP")
+    assert_contains "Hosted: a fresh auth cooldown denies" "$OUTPUT" "authentication cooldown"
     rm -rf "$TMP_CAP"
 fi
 

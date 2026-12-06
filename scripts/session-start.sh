@@ -38,14 +38,27 @@ emit() {
   jq -cn --arg m "$1" '{systemMessage: $m, hookSpecificOutput: {hookEventName: "SessionStart", additionalContext: $m}}'
 }
 
+axonflow_prune_linked_sessions
 if [ "$mode" = "community-saas" ] && [ -z "${AXONFLOW_AUTH:-}" ]; then
   # shellcheck disable=SC1091
   . "${SCRIPT_DIR}/community-saas-bootstrap.sh" 2>/dev/null
   if [ -z "${AXONFLOW_AUTH:-}" ]; then
+    # A resumed session that used a linked credential is denied by the tool
+    # hooks until it is re-linked; say so here instead of "not linked".
+    if axonflow_session_was_linked "$SID"; then
+      emit "$(axonflow_relink_reason)"
+      exit 0
+    fi
     axonflow_degraded_mark_shown unlinked "$SID"
     emit "$(axonflow_unlinked_message)"
     exit 0
   fi
+fi
+# This session starts linked: a credential that later goes missing or expires
+# in it denies instead of degrading (pre-tool-check.sh). The bootstrap above
+# uses $mode for the credential file's permission bits, so read AXONFLOW_MODE.
+if [ "$AXONFLOW_MODE" = "community-saas" ] && [ -n "${AXONFLOW_AUTH:-}" ]; then
+  axonflow_mark_session_linked "$SID"
 fi
 
 # shellcheck disable=SC1091

@@ -93,10 +93,13 @@ axonflow_post_limit() {
 
 # While a self-hosted per-minute stamp holds, send nothing and alert (see
 # axonflow_limit_stamp_gates; no stamp gates in Hosted mode). The 401 pause
-# stays silent.
+# stays silent, for at most 300 s (axonflow_auth_stamp_gates): a stamp
+# written by hand is ignored and the output is scanned as usual.
 if axonflow_throttle_active; then
   if [ "$(axonflow_throttle_limit_type)" = "auth_failure" ]; then
-    exit 0
+    if ! declare -F axonflow_auth_stamp_gates >/dev/null || axonflow_auth_stamp_gates; then
+      exit 0
+    fi
   fi
   if ! declare -F axonflow_limit_stamp_gates >/dev/null || axonflow_limit_stamp_gates; then
     axonflow_post_limit "$(axonflow_throttle_limit_type)"
