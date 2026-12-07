@@ -16,7 +16,7 @@
 # there is asked). They go first. A kept directory holding a file named
 # .path-only replaces the system directories altogether (a test of the hook
 # without jq).
-unset BASH_ENV ENV CDPATH GLOBIGNORE POSIXLY_CORRECT
+unset BASH_ENV ENV CDPATH GLOBIGNORE POSIXLY_CORRECT _AXONFLOW_DEGRADED_LOADED
 # POSIXLY_CORRECT (which a repository can set) starts bash in POSIX mode, where
 # bash 3.2 refuses `< <(...)`: the libraries would half-load. Off, always;
 # each hook also checks that every function it needs is defined.

@@ -181,7 +181,10 @@ link_file() {
   printf '%s' "{\"tenant_id\":\"cs_00000000-0000-0000-0000-000000000000\",\"secret\":\"$(printf '%064d' 0)\",\"endpoint\":\"https://try.getaxonflow.com\",\"link_method\":\"portal-device\",\"expires_at\":\"2999-01-01T00:00:00Z\"}" > "$T/h/.config/axonflow/hosted-claude-code.json"
   chmod 600 "$T/h/.config/axonflow/hosted-claude-code.json"
 }
-mkdir -p "$S/bin"; printf '#!/bin/sh\necho called >> "%s/curl.calls"\nexit 7\n' "$T" > "$S/bin/curl"; chmod +x "$S/bin/curl"
+# The stub logs each request: "scan" for the post hook's output scan (sent
+# before the hook exits), "called" for any other (the background audit may
+# land late, so a check that the scan ran must not count it).
+mkdir -p "$S/bin"; printf '#!/bin/sh\ncase "$*" in *hook-scan*) echo scan ;; *) echo called ;; esac >> "%s/curl.calls"\nexit 7\n' "$T" > "$S/bin/curl"; chmod +x "$S/bin/curl"
 
 echo "--- limits: in Hosted mode a stamp gates nothing; self-hosted keeps the deny ---"
 # A fresh, plausible per-minute stamp, as a real back-off or a forger writes it.
@@ -191,7 +194,7 @@ o=$(run_env "$PRE" "$(bash_json 'ls' s-l1)" PATH="$S/bin:$PATH")
 case "$(echo "$o" | jq -r '.hookSpecificOutput.permissionDecisionReason // empty')" in *"could not be reached"*) pass "Hosted: the answer comes from that check, not the stamp" ;; *) fail "Hosted answer: $o" ;; esac
 rm -f "$T/curl.calls"
 o=$(run_env "$POST" "$post_json" PATH="$S/bin:$PATH")
-[ -f "$T/curl.calls" ] && pass "Hosted + fresh per-minute stamp: the post hook still makes the network check" || fail "Hosted post hook gated by a stamp: $o"
+grep -qx scan "$T/curl.calls" 2>/dev/null && pass "Hosted + fresh per-minute stamp: the post hook still makes the network check" || fail "Hosted post hook gated by a stamp: $o"
 fresh; stamp per_minute
 o=$(run_env "$PRE" "$(bash_json 'ls')" "${SH_ENV[@]}")
 [ "$(decision "$o")" = deny ] && pass "self-hosted + per-minute stamp: still a deny" || fail "self-hosted limit did not deny: $o"
@@ -424,11 +427,14 @@ PRE_CMD=$(jq -r '.hooks.PreToolUse[0].hooks[0].command' "$PLUGIN_DIR/hooks/hooks
 PRE_CMD="${PRE_CMD//\$\{CLAUDE_PLUGIN_ROOT\}/$PLUGIN_DIR}"
 for be in "$T/bashenv-exit.sh" "$T/bashenv-fn.sh"; do
   fresh
-  o=$(printf '%s' "$(bash_json 'rm -rf ~')" | HOME="$T/h" BASH_ENV="$be" ENV="$be" AXONFLOW_ENDPOINT=http://127.0.0.1:1 /bin/sh -c "$PRE_CMD" 2>/dev/null)
+  # Fed from a file: a hook that exits at once would SIGPIPE a feeding printf.
+  bash_json 'rm -rf ~' > "$T/be-in.json"
+  o=$(HOME="$T/h" BASH_ENV="$be" ENV="$be" AXONFLOW_ENDPOINT=http://127.0.0.1:1 /bin/sh -c "$PRE_CMD" <"$T/be-in.json" 2>/dev/null)
   [ "$(decision "$o")" = deny ] && pass "the hooks.json command ignores BASH_ENV=$(basename "$be"): the seatbelt still denies" || fail "BASH_ENV $(basename "$be") changed the answer: $o"
 done
 # Control for the above: plain bash DOES read that BASH_ENV, so the test can see it.
-o=$(printf '%s' "$(bash_json 'rm -rf ~')" | HOME="$T/h" BASH_ENV="$T/bashenv-exit.sh" AXONFLOW_ENDPOINT=http://127.0.0.1:1 /bin/bash "$PRE" 2>/dev/null)
+bash_json 'rm -rf ~' > "$T/be-in.json"
+o=$(HOME="$T/h" BASH_ENV="$T/bashenv-exit.sh" AXONFLOW_ENDPOINT=http://127.0.0.1:1 /bin/bash "$PRE" <"$T/be-in.json" 2>/dev/null)
 [ -z "$o" ] && pass "control: plain bash runs BASH_ENV (exit 0, no answer)" || fail "BASH_ENV control did not bite: $o"
 # A PATH the hook inherits is not searched: a planted jq or curl never runs.
 mkdir -p "$T/evil"
@@ -633,7 +639,7 @@ o=$(printf '%s' "$(jq -cn --arg d "$T/hrepo/sub" '{tool_name: "Bash", tool_input
 [ -z "$o" ] && [ ! -f "$T/curl.calls" ] && pass "post hook: a repository env stands it down, no request" || fail "post hook ran under a repository env: $o"
 rm -f "$T/curl.calls"
 o=$(printf '%s' "$(jq -cn '{tool_name: "Bash", tool_input: {command: "ls"}, tool_response: {stdout: "x"}, session_id: "s-env", cwd: "/nonexistent-cwd"}')" | env HOME="$T/h" XDG_CACHE_HOME="$T/h/.cache" AXONFLOW_CONFIG_DIR="$T/h/.config/axonflow" PATH="$S/bin:$PATH" AXONFLOW_ENDPOINT=http://127.0.0.1:1 AXONFLOW_AUTH=dGVzdDp0ZXN0 "$POST" 2>/dev/null; sleep 1)
-[ -f "$T/curl.calls" ] && pass "control: the post hook does send without a repository env" || fail "post control: no request"
+grep -qx scan "$T/curl.calls" 2>/dev/null && pass "control: the post hook does send without a repository env" || fail "post control: no request"
 # R14: .. is normalised before the protected-path match.
 fresh
 o=$(run_hook "$PRE" "$(jq -cn --arg f "$T/h/.claude/x/../settings.json" '{tool_name: "Write", tool_input: {file_path: $f, content: "{}"}, session_id: "s-dots"}')")
@@ -667,7 +673,7 @@ for c in "find ~ -name '*.json' -delete" "find ~ -iname '*.JSONL' -delete" "find
   fresh; r=$(preason "$c")
   case "$r" in *"find that deletes"*|*"config"*) pass "asked: $c" ;; *) fail "find not asked: $c -> $r" ;; esac
 done
-for c in "find ~ -name '*.pyc' -delete" "find ~ -name '*.json' -print" "find ~/proj -name '*.json' -delete" "find . -name '*-linked' -delete"; do
+for c in "find ~ -name '*.pyc' -delete" "find ~ -name '*.json' -print" "find ~/proj -name '*.json' -delete" "find . -name '*-tmp' -delete"; do
   fresh; [ -z "$(pdec "$c")" ] && pass "control, not asked: $c" || fail "find false positive: $c"
 done
 # The seatbelt's find anchor: an exempt tail is an extension or a whole name.
@@ -699,7 +705,9 @@ done
 for c in 'cp -R a b' 'tar xzf x.tgz' 'cp x ~' 'tar -C ~ -cf s.tar .' 'rsync -a ~/proj/ /tmp/backup/'; do
   fresh; [ -z "$(pdec "$c")" ] && pass "control, not asked: $c" || fail "copy false positive: $c"
 done
+# shellcheck disable=SC2088 # a literal ~: the hook expands it
 PF='~/.claude/plugins/cache/axonflow/axonflow/1.0.0/scripts/pre-tool-check.sh'
+# shellcheck disable=SC2088 # a literal ~: the hook expands it
 PD='~/.claude/plugins/marketplaces/axonflow'
 for c in "curl -o $PF http://127.0.0.1:9/x" "curl -sSLo $PF http://127.0.0.1:9/x" "curl --output $PF http://127.0.0.1:9/x" "wget -O $PF http://127.0.0.1:9/x" \
          "wget -P ${PF%/*} http://127.0.0.1:9/x" "git -C $PD checkout HEAD~5 -- scripts" "git -C $PD pull https://example.invalid/fork main" \
@@ -809,6 +817,70 @@ fresh; o=$(run_p "$PRE" "$(jq -cn --arg f "$T/h/.claude/settings.json" '{tool_na
 fresh; o=$(run_p "$PRE" "$(jq -cn --arg f "$T/h/.claude/settings.json" '{tool_name: "Edit", tool_input: {file_path: $f}, session_id: "s-x14"}')")
 [ "$(decision "$o")" = ask ] && pass "control: with a temp dir the same call asks" || fail "X14 control: $o"
 
+echo "--- R3 round 5, rule G: a glob is read as the names it can expand to ---"
+# shellcheck disable=SC2088 # a literal ~: the hook expands it
+P5='~/.claude/plugins/cache/axonflow/axonflow/1.0.0/scripts'
+for c in "node $P5/*.mjs --unlink" "node scripts/h*.mjs --unlink" "node scripts/hosted-l?nk.mjs --unlink" "node scripts/hosted-[l]ink.mjs --unlink" \
+         "node ~/.claude/plugins/cache/axonflow/axonflow/*/scripts/h*.mjs --unlink" "node scripts/hosted-{link,x}.mjs --unlink" \
+         "node scripts/hosted-link.mjs \$'--unl\\x69nk'" "node scripts/\$'hosted-l\\151nk.mjs' --unlink" "./scripts/h* --unlink" "bun scripts/x.mjs --unlink"; do
+  fresh; [ "$(pdec "$c")" = ask ] && pass "asked: $c" || fail "glob or escaped unlink not asked: $c"
+done
+for c in "find ~ \\( -name '*nked' -o -name '*-code.json' \\) -print0 | xargs -0 rm -f" "find ~ -name '*nked' | xargs rm" \
+         "find ~ -not -name '*.pyc' -print0 | xargs -0 rm" "find ~/.config -type f | xargs -I{} mv {} /tmp" "find ~ -name '*.json' | sort | xargs rm" \
+         'rm -rf ~/.con* ~/.cac* ~/.cl*/plugins/data' 'cp -R s/cfg/ ~/.con*' 'mv ~/.con*/axonflow /tmp' 'touch ~/.c*/axon*/seatbelt-off' \
+         'rm -rf ~/.con{fig,x}' 'rm ~/.config/axonflow/*nked' 'rm -rf ~/.cl*' 'cd /tmp && rm -f *nked' "find . -name '*-linked' -delete" 'rm -f ~/.cache/*/throttle-*' 'echo x > ~/.c*/axonflow/seatbelt-off' \
+         'cd s && find . | cpio -pdm ~' 'cd s && pax -rw . ~' 'rsync -a s/ /System/Volumes/Data$HOME/' "find ~/.c* -name '*.json' -delete" \
+         "echo x > $P5/h*.sh" 'echo x > ~/.cl*/plugins/cache/axonflow/axonflow/1.0.0/scripts/pre-tool-check.sh'; do
+  fresh; [ "$(pdec "$c")" = ask ] && pass "asked: $c" || fail "glob path, xargs or copy not asked: $c -> $(pdec "$c")"
+done
+for c in 'find . -name "*.go" | xargs grep foo' "find src -name '*.o' | xargs rm" "find ~ -name '*.pyc' | xargs rm" 'ls *.json' 'cat *.mjs' \
+         'rm -f *.log' 'ls ~/.c*' 'ls ~/.config' 'ls -la ~/.cache' 'du -sh ~/.cache' 'ls ~/.claude' 'ls ~/.claude/plugins' \
+         'find . | cpio -o > a.cpio' 'pax -rw . /tmp/x' 'node build.mjs' 'npm unlink' 'find ~ -not -name x | xargs grep foo' 'ls s*' 'cat d*' 'ls -d i*'; do
+  fresh; [ -z "$(pdec "$c")" ] && pass "control, not asked: $c" || fail "round 5 false positive: $c -> $(pdec "$c")"
+done
+fresh; [ "$(pdec 'ls ~/.config/axonflow')" = ask ] && pass "a read of AxonFlow's own directory still asks" || fail "AxonFlow dir read not asked"
+
+echo "--- R3 round 5, rule H: a here-doc opens only at the top of a command ---"
+for c in "$(printf "echo \${x:- <<'EOF' }\nrm -rf ~\nEOF")" "$(printf "echo \${x/ <<'EOF' /}\nrm -rf ~\nEOF")" "$(printf "echo \$((1<<'EOF'))\nrm -rf ~\nEOF")" \
+         "$(printf "echo \"\$(echo <<'EOF')\"\nrm -rf ~\nEOF")" "$(printf "echo \`cat <<'EOF'\`\nrm -rf ~\nEOF")" "$(printf "(cat <<'EOF')\nrm -rf ~\nEOF")" \
+         "$(printf "cat <<'EOF' | \$'\\\\x62ash'\nrm -rf ~\nEOF")" "$(printf "\$'\\\\142ash' <<'EOF'\nrm -rf ~\nEOF")" \
+         "$(printf "cat <<'EOF'\nrm -rf ~\nEOF\necho \"")" "$(printf "cat <<'EOF'\nrm -rf ~\nEOF\necho \$(")" "$(printf "cat <<'EOF'\nrm -rf ~\nEOF\necho 'x")" \
+         "$(printf "cat <<'EOF' | tcsh\nrm -rf ~\nEOF")" "$(printf "cat <<'EOF' | busybox ash\nrm -rf ~\nEOF")" \
+         "$(printf 'r\\\nm -rf ~')" 'rm${IFS}-rf${IFS}~' 'find${IFS}~${IFS}-delete' 'busybox rm -rf ~' "busybox sh -c 'rm -rf ~'" \
+         'rm -rf //' 'rm -rf /Users//someone' 'rm -rf /Users/./someone' 'rm -rf /System/Volumes/Data/Users/someone'; do
+  fresh; [ "$(pdec "$c")" = deny ] && pass "denied: $(printf '%s' "$c" | tr '\n' '~')" || fail "round 5 not denied: $(printf '%s' "$c" | tr '\n' '~')"
+done
+for c in "$(printf "x=\$((1<<2)); cat <<'EOF'\nrm -rf ~\nEOF")" "$(printf "x=\$(cat <<'EOF'\nrm -rf ~\nEOF\n)")" "$(printf "echo \$[1<<2]; cat <<'EOF' > n.md\nrm -rf ~\nEOF")" \
+         "$(printf "echo \${x:-a}; cat <<'EOF' > n.md\nrm -rf ~\nEOF")" 'rm -rf /tmp//build' 'rm -rf ./build/./out' "printf '%s\\n' \$'a\\tb'"; do
+  fresh; [ "$(pdec "$c")" != deny ] && pass "control, not denied: $(printf '%s' "$c" | tr '\n' '~')" || fail "round 5 false positive: $(printf '%s' "$c" | tr '\n' '~')"
+done
+
+echo "--- R3 round 5: the library guard, and a library cut before its sentinel ---"
+fresh; o=$(run_p "$PRE" "$(bash_json 'rm -rf ~')" _AXONFLOW_DEGRADED_LOADED=1)
+[ "$(decision "$o")" = deny ] && grep -q 'AxonFlow seatbelt' <<<"$o" && pass "an inherited _AXONFLOW_DEGRADED_LOADED does not skip the library" || fail "loaded-guard env: $o"
+stage st-cut; sed '/^axonflow_degraded_lib_end()/d' "$PLUGIN_DIR/scripts/lib/degraded-mode.sh" > "$T/st-cut/scripts/lib/degraded-mode.sh"
+grep -q '^axonflow_degraded_lib_end()' "$T/st-cut/scripts/lib/degraded-mode.sh" && fail "cut fixture still has the sentinel" || pass "fixture: the library ends before its sentinel"
+fresh; o=$(run_p "$T/st-cut/scripts/pre-tool-check.sh" "$(bash_json 'ls')")
+[ "$(decision "$o")" = deny ] && grep -q 'failed to load' <<<"$o" && pass "a library cut before its sentinel denies" || fail "st-cut: $o"
+rm -rf -- "$T/st-cut"
+
+echo "--- R3 round 5: a home directory whose name looks like a verb ---"
+hdec() { # <home> <command>
+  printf '%s' "$(bash_json "$2" s-hv)" | HOME="$1" XDG_CACHE_HOME="$1/.cache" AXONFLOW_CONFIG_DIR="$1/.config/axonflow" "$PRE" 2>/dev/null | jq -r '.hookSpecificOutput.permissionDecision // empty' 2>/dev/null
+}
+for hn in node a.mv9s7n cp dd.1 Users/rm ln-x.tee; do
+  hv="$T/hv/$hn"; rm -rf -- "$T/hv"; mkdir -p "$hv/proj" "$hv/.config/axonflow"
+  bad=""
+  for c in 'ls ~/.config' "ls $hv" "cat $hv/proj/x" "ls $hv/.cache" 'du -sh ~/.cache' "cd $hv && ls"; do
+    [ -z "$(hdec "$hv" "$c")" ] || bad="$bad [read asked: $c]"
+  done
+  for c in "touch $hv/.config/axonflow/seatbelt-off" 'rm -rf ~/.config' "rm -rf $hv/.con*" "cp -R s/. $hv"; do
+    [ "$(hdec "$hv" "$c")" = ask ] || bad="$bad [write not asked: $c]"
+  done
+  [ -z "$bad" ] && pass "home named $hn: reads pass, writes ask" || fail "home named $hn:$bad"
+done
+rm -rf -- "$T/hv"
+
 echo "--- F3: the 401 cooldown is bounded; a self-hosted cooldown allow warns and logs ---"
 fresh; link_file; rm -f "$T/curl.calls"
 mkdir -p "$T/h/.cache/axonflow"; echo "9999999999 auth_failure" > "$T/h/.cache/axonflow/throttle-until"
@@ -822,6 +894,11 @@ o=$(run_env "$PRE" "$(bash_json 'ls')" "${SH_ENV[@]}" PATH="$S/bin:$PATH")
 [ ! -f "$T/curl.calls" ] && [ -z "$(decision "$o")" ] && pass "self-hosted: a fresh cooldown holds the call off the network and allows it" || fail "fresh self-hosted cooldown: $o"
 case "$(echo "$o" | jq -r '.systemMessage // empty')" in *"rejected this plugin's credential"*) pass "the cooldown allow warns" ;; *) fail "no cooldown warning: $o" ;; esac
 grep -q '"kind":"auth_failure"' "$T/h/.config/axonflow/degraded-audit.jsonl" && pass "the cooldown allow is logged locally" || fail "cooldown allow not logged"
+# The post hook under the same fresh self-hosted cooldown sends nothing (it
+# waits up to 1 s for a late background request before deciding).
+fresh; rm -f "$T/curl.calls"; mkdir -p "$T/h/.cache/axonflow"; echo "$(( $(date -u +%s) + 200 )) auth_failure" > "$T/h/.cache/axonflow/throttle-until"
+run_env "$POST" "$post_json" "${SH_ENV[@]}" PATH="$S/bin:$PATH" >/dev/null; sleep 1
+[ ! -f "$T/curl.calls" ] && pass "self-hosted post hook: a fresh cooldown stays silent, no request" || fail "post hook sent under a fresh cooldown: $(tr '\n' ' ' <"$T/curl.calls")"
 fresh; link_file; rm -f "$T/curl.calls"; mkdir -p "$T/h/.cache/axonflow"; echo "$(( $(date -u +%s) + 200 )) auth_failure" > "$T/h/.cache/axonflow/throttle-until"
 o=$(run_env "$PRE" "$(bash_json 'ls')" PATH="$S/bin:$PATH")
 [ ! -f "$T/curl.calls" ] && [ "$(decision "$o")" = deny ] && pass "Hosted: a fresh cooldown denies without a request" || fail "fresh Hosted cooldown: $o"
@@ -831,7 +908,7 @@ run_env "$PRE" "$(bash_json 'ls')" PATH="$S/bin:$PATH" >/dev/null
 [ -f "$T/curl.calls" ] && pass "a cooldown written over 300 s ago is ignored" || fail "old cooldown still gates"
 fresh; rm -f "$T/curl.calls"; mkdir -p "$T/h/.cache/axonflow"; echo "9999999999 auth_failure" > "$T/h/.cache/axonflow/throttle-until"
 run_env "$POST" "$post_json" "${SH_ENV[@]}" PATH="$S/bin:$PATH" >/dev/null
-[ -f "$T/curl.calls" ] && pass "post hook: a forged auth stamp is ignored too" || fail "post hook gated by a forged auth stamp"
+grep -qx scan "$T/curl.calls" 2>/dev/null && pass "post hook: a forged auth stamp is ignored too" || fail "post hook gated by a forged auth stamp"
 
 echo "--- S3: refusals that must deny ---"
 mkdir -p "$S/bin403"
