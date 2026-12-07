@@ -1163,7 +1163,37 @@ done
 TIMED_MAX=8 timed ask "50000 substitutions" "echo $(rep '$(a)' 50000)"
 TIMED_MAX=8 timed ask "50000 backtick substitutions" "echo $(rep '`a`' 50000)"
 TIMED_MAX=8 timed ask "a here-doc, then 100000 lines" "cat <<'E' > n.md"$'\nx\nE\n'"$(rep $'a\n' 100000)"
-TIMED_MAX=8 timed "" "an ANSI-C word of 50000 escapes" "echo \$'$(rep '\x41' 50000)'"
+TIMED_MAX=8 timed ask "an ANSI-C word of 50000 escapes: over the word cap" "echo \$'$(rep '\x41' 50000)'"
+TIMED_MAX=8 timed "" "an ANSI-C word of 4000 escapes" "echo \$'$(rep '\x41' 4000)'"
+
+echo "--- R3 (after 1.16.0): a command or a word too long to read in time is asked before any per-word work ---"
+W240=$(rep 'a/' 120000)
+TIMED_MAX=4 timed ask "a 240 KB word with no =" "echo $W240"
+TIMED_MAX=4 timed ask "a 240 KB word with = at the end" "echo $W240=x"
+TIMED_MAX=4 timed ask "a 240 KB word in an assignment" "X=$W240 ls"
+TIMED_MAX=4 timed ask "a 70 KB command of short words" "echo $(rep 'abcdefg ' 9000)"
+TIMED_MAX=4 timed ask "a 20 KB word" "echo $(rep 'a/' 10000)"
+TIMED_MAX=4 timed "" "control: a 15 KB word" "echo $(rep 'a/' 7500)"
+HD120=$(rep $'some ordinary line of text here\n' 3800)
+TIMED_MAX=4 timed "" "control: a 120 KB here-doc written to a file" "$(printf "cat <<'EOF' > big.txt\n%s\nEOF" "$HD120")"
+TIMED_MAX=4 timed deny "a 120 KB here-doc, then rm -rf ~" "$(printf "cat <<'EOF' > big.txt\n%s\nEOF\nrm -rf ~" "$HD120")"
+TIMED_MAX=4 timed ask "a 120 KB here-doc piped to a shell" "$(printf "cat <<'EOF' | sh\n%s\nEOF" "$HD120")"
+r=$(bash -c '. "$1"; _axonflow_size_over "$2"' _ "$LIB" "echo $(rep 'a/' 10000)")
+[ "$r" = "a word too long to check (over 16384 characters)" ] && pass "the config check names the word cap" || fail "size_over: $r"
+r=$(bash -c '. "$1"; _axonflow_size_over "$2"' _ "$LIB" "echo $(rep 'abcdefg ' 9000)")
+[ "$r" = "a command too long to check (over 65536 characters)" ] && pass "the config check names the command cap" || fail "size_over cmd: $r"
+t0=$(now); r=$(bash -c '. "$1"; axonflow_touches_protected_config Bash "$2"' _ "$LIB" "$(jq -cn --arg c "echo $(rep 'a/' 10000)=x" '{command: $c}')"); t1=$(now)
+[ "$r" = "a word too long to check (over 16384 characters)" ] && [ "$(echo "$t1 - $t0 < 4" | bc)" = 1 ] && pass "the config check itself asks for a 20 KB word" || fail "config check word cap: $r"
+r=$(bash -c '. "$1"; axonflow_touches_protected_config Write "$2"' _ "$LIB" "$(jq -cn --arg f "/tmp/$W240" '{file_path: $f}')")
+[ "$r" = "a path too long to check (over 16384 characters)" ] && pass "a Write to a 240 KB path is asked" || fail "long Write path: $r"
+r=$(bash -c '. "$1"; axonflow_catastrophic_reason Bash "$2"' _ "$LIB" "$(jq -cn --arg c "echo $W240" '{command: $c}')")
+[ "$r" = "__AXF_SLOW__" ] && pass "the seatbelt answers too slow for a 240 KB word, in process" || fail "seatbelt size: $r"
+# Without jq: a Bash call whose hook JSON is too long to read is denied fast;
+# a long call of another tool is not read by the seatbelt.
+t0=$(now); o=$(nojq_pre "echo $W240" AXONFLOW_ENDPOINT=http://127.0.0.1:1); t1=$(now)
+[ "$(nojq_decision "$o")" = deny ] && [ "$(echo "$t1 - $t0 < 4" | bc)" = 1 ] && pass "no jq: a 240 KB word is denied in $(echo "$t1 - $t0" | bc)s" || fail "no jq: 240 KB word: $o"
+o=$(printf '%s' "$(jq -cn --arg c "$HD120$HD120" '{tool_name: "Write", tool_input: {file_path: "big.txt", content: $c}}')" | env -i HOME="$T/h" PATH="$S/nojq" AXONFLOW_ENDPOINT=http://127.0.0.1:1 /bin/bash "$PRE" 2>/dev/null)
+case "$o" in *deny*) fail "no jq: a 240 KB Write denied: $o" ;; *) pass "no jq: a 240 KB Write is not denied by the seatbelt" ;; esac
 for c in 'rm \-rf ~' 'sudo \rm -rf /'; do fresh; [ "$(pdec "$c")" = deny ] && pass "denied: $c" || fail "not denied: $c"; done
 fresh; [ "$(pdec '\cd ~ && rm -rf *')" = deny ] && pass "denied: \\cd ~ && rm -rf *" || fail "\\cd ~ then rm -rf * not denied"
 fresh; [ "$(pdec "rm \$'-f' ~/x")" != deny ] && pass "control: rm \$'-f' ~/x is not denied" || fail "\$'-f' on a file denied"

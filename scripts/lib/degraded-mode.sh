@@ -501,6 +501,26 @@ _axonflow_base_v() {
   case "$_AXF_BASE" in */*) _AXF_BASE="${_AXF_BASE##*/}" ;; esac
 }
 
+# _axonflow_size_over <command>: 0, with the reason printed, when the command
+# (its data here-doc bodies dropped) is longer than
+# AXONFLOW_CHECK_MAX_CMD_BYTES or holds a word longer than
+# AXONFLOW_CHECK_MAX_WORD_BYTES. Checked before any per-word work, so no
+# expansion that grows with a word's length (bash 3.2 pattern removal is
+# quadratic) can run the hook past its timeout. Linear: one length test, and
+# for a command over the word cap one awk pass.
+_axonflow_size_over() {
+  local c="$1" w
+  [ "${#c}" -gt "$AXONFLOW_CHECK_MAX_WORD_BYTES" ] || return 1
+  case "$c" in *"<<"*) c=$(printf '%s\n' "$c" | _axonflow_drop_data_heredocs) ;; esac
+  if [ "${#c}" -gt "$AXONFLOW_CHECK_MAX_CMD_BYTES" ]; then
+    printf '%s' "a command too long to check (over $AXONFLOW_CHECK_MAX_CMD_BYTES characters)"; return 0
+  fi
+  [ "${#c}" -gt "$AXONFLOW_CHECK_MAX_WORD_BYTES" ] || return 1
+  w=$(printf '%s\n' "$c" | LC_ALL=C awk -v m="$AXONFLOW_CHECK_MAX_WORD_BYTES" '{ n = split($0, a, /[ \t]+/); for (i = 1; i <= n; i++) if (length(a[i]) > m) { print "x"; exit } }')
+  [ -n "$w" ] || return 1
+  printf '%s' "a word too long to check (over $AXONFLOW_CHECK_MAX_WORD_BYTES characters)"
+}
+
 # _axonflow_brace_over <command>: 0 when the command has more brace lists
 # than AXONFLOW_BRACE_MAX_GROUPS (counted as "{"), too many to expand. A
 # here-doc body that is data (_axonflow_drop_data_heredocs) does not count.
@@ -674,6 +694,7 @@ _axonflow_catastrophic_reason_depth() {
   local depth="$1" cmd="$2" squeezed seg first arg k
   # Past the config check's size budget, the hook asks (AXONFLOW_SLOW_RULE).
   if [ "${#cmd}" -gt "$AXONFLOW_CHECK_MAX_BYTES" ]; then printf '%s' "$AXONFLOW_SLOW_RULE"; return 0; fi
+  if [ "$depth" = 0 ] && _axonflow_size_over "$cmd" >/dev/null; then printf '%s' "$AXONFLOW_SLOW_RULE"; return 0; fi
   # $IFS and ${IFS} split words like a space (rm${IFS}-rf${IFS}~).
   _axonflow_lit_sub_v "$cmd" "\${IFS}" ' '; _axonflow_lit_sub_v "$_AXF_LS" "\$IFS" ' '; cmd="$_AXF_LS"
   squeezed=$(printf '%s' "$cmd" | tr -d ' \t')
@@ -827,6 +848,14 @@ axonflow_catastrophic_reason() {
 # is missing, reading tool_name and command with sed (one-line hook JSON).
 axonflow_catastrophic_reason_nojq() {
   local input="$1" tool cmd
+  # Raw hook JSON too long to read with sed in time: a Bash call is answered
+  # as too slow (denied without jq), any other tool is not read here.
+  if [ "${#input}" -gt $((AXONFLOW_CHECK_MAX_CMD_BYTES + 4096)) ]; then
+    case "$input" in
+      *'"tool_name":"Bash"'*|*'"tool_name": "Bash"'*) printf '%s' "$AXONFLOW_SLOW_RULE"; return 0 ;;
+      *) return 1 ;;
+    esac
+  fi
   tool=$(printf '%s' "$input" | sed -n -E 's/.*"tool_name"[[:space:]]*:[[:space:]]*"([^"]*)".*/\1/p' | head -1)
   [ "$tool" = "Bash" ] || return 1
   cmd=$(printf '%s' "$input" | sed -n -E 's/.*"command"[[:space:]]*:[[:space:]]*"(([^"\\]|\\.)*)".*/\1/p' | head -1)
@@ -1731,6 +1760,9 @@ axonflow_touches_protected_config() {
     Write|Edit|NotebookEdit|MultiEdit)
       f=$(printf '%s' "$input" | jq -r '.file_path // .notebook_path // empty' 2>/dev/null)
       [ -n "$f" ] || return 1
+      if [ "${#f}" -gt "$AXONFLOW_CHECK_MAX_WORD_BYTES" ]; then
+        printf '%s' "a path too long to check (over $AXONFLOW_CHECK_MAX_WORD_BYTES characters)"; return 0
+      fi
       n=$(_axonflow_norm_path "$f" "$cwd") || return 1
       _axonflow_protected_hit "$n" "$cwd" || _axonflow_plugin_path_hit "$n"
       return $?
@@ -1744,6 +1776,7 @@ axonflow_touches_protected_config() {
   if [ "${#cmd}" -gt "$AXONFLOW_CHECK_MAX_BYTES" ]; then
     printf '%s' "a command too long to check (over $AXONFLOW_CHECK_MAX_BYTES characters)"; return 0
   fi
+  if hit=$(_axonflow_size_over "$cmd"); then printf '%s' "$hit"; return 0; fi
   # A here-doc body that nothing runs is data (a file the command writes,
   # say), not paths: dropped first (_axonflow_drop_data_heredocs).
   cmd=$(printf '%s\n' "$cmd" | _axonflow_drop_data_heredocs)
@@ -1884,7 +1917,9 @@ axonflow_touches_protected_config() {
       vals[${#vals[@]}]="${BASH_REMATCH[2]}"
     fi
     local -a cands=("$w")
-    [ "$w" != "${w#*=}" ] && cands[1]="${w#*=}"
+    # A regex, not ${w#*=}: bash 3.2's pattern removal is quadratic on a
+    # long word with no "=" (or a late one).
+    [[ "$w" =~ ^[^=]*=(.*)$ ]] && cands[1]="${BASH_REMATCH[1]}"
     for cand in "${cands[@]}"; do
       case "$cand" in
         /*|"~"*|\$*|*..*) ;;
@@ -1946,6 +1981,10 @@ AXONFLOW_INSTALL_MARK=install-linked
 # 15-second timeout, after which Claude Code runs the call anyway).
 AXONFLOW_CHECK_MAX_BYTES=262144
 AXONFLOW_CHECK_MAX_WORDS=600
+# Before any per-word work: a command (data here-doc bodies dropped) over
+# 64 KB, or one word over 16 KB, is asked (_axonflow_size_over).
+AXONFLOW_CHECK_MAX_CMD_BYTES=65536
+AXONFLOW_CHECK_MAX_WORD_BYTES=16384
 # And a time budget for the seatbelt and this check together, counted from
 # _AXF_CHECK_T0 (set by the hook): past it the call is asked. The seatbelt
 # then returns AXONFLOW_SLOW_RULE, which the hook reads as "ask", not deny.
