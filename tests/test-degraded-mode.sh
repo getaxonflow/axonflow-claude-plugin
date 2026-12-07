@@ -378,13 +378,50 @@ for j in "$(printf '{\n  "tool_name": "Bash",\n  "tool_input": {\n    "command":
 done
 o=$(nojq_raw "$(printf '{\n  "tool_name": "Bash",\n  "tool_input": {\n    "command": "echo hi\\nrm -rf ~"\n  }\n}')")
 [ "$(nojq_decision "$o")" = deny ] && pass "no jq, pretty-printed JSON: an escaped line break before rm -rf ~ is denied" || fail "no jq, pretty-printed newline not denied: $o"
-for s in '{"command":"x' '{"command":5}' '{"command":"a\qb"}' '{"command":"a\u00zzb"}' '{"command":"a\u0000b"}'; do
-  r=$(printf '%s' "$s" | bash -c '. "$1"; _axonflow_json_command' _ "$LIB")
-  [ "$r" = BAD ] && pass "unreadable JSON command: $s" || fail "decoder read: $s -> $r"
+jdec() { printf '%s' "$1" | bash -c '. "$1"; _axonflow_json_command' _ "$LIB"; }
+for s in '{"command":"x' '{"command":5}' '{"command":"a\qb"}' '{"command":"a\u00zzb"}' '{"command":"a\u0000b"}' \
+         "$(printf '{"command":"a\nb"}')" "$(printf '{"x":"a\tb","command":"ls"}')"; do
+  r=$(jdec "$s")
+  [ "$r" = "BAD " ] && pass "unreadable JSON: $(printf '%s' "$s" | od -c | head -1 | cut -c9-70)" || fail "decoder read: $s -> $r"
 done
-r=$(printf '%s' '{"command":"a\"b\\c\/d\u0041\u00e9"}' | bash -c '. "$1"; _axonflow_json_command' _ "$LIB")
-[ "$r" = "OK
-a\"b\\c/dA?" ] && pass "the decoder reads quotes, backslashes, slashes and \\u escapes" || fail "decoder: $r"
+r=$(jdec '{"command":"a\"b\\c\/d\u0041\u00e9"}')
+[ "${r:0:4}" = "OK  " ] && [ "${r:69}" = "a\"b\\c/dA?" ] && pass "the decoder reads quotes, backslashes, slashes and \\u escapes" || fail "decoder: $r"
+r=$(jdec '{"command":"a\u000db\rc"}')
+[ "${r:69}" = "a
+b
+c" ] && pass "\\u000d and \\r decode to a line break" || fail "carriage return decoded as: $(printf '%s' "${r:69}" | od -c | head -1)"
+r=$(jdec '{"tool_name":"Bash","tool_input":{"command":"ls"}}')
+[ "${r:0:4}" = "OK  " ] && [ "$(printf '%s' "${r:4:64}" | tr -d ' ')" = Bash ] && [ "${r:69}" = ls ] && pass "the reader gives the tool name and the command" || fail "reader: $r"
+
+# R3 round 2 of #154: shapes a jq reading takes differently are unreadable,
+# and unreadable denies. Each with three payloads, as hook JSON DATA.
+for p in 'rm -rf ~' 'sudo rm -rf /' 'rm -rf /Users'; do
+  for j in '{"tool_name":"Bash","tool_input":{"command":"ls","command":"'"$p"'"}}' \
+           '{"tool_name":"Bash","x":{"command":"ls"},"tool_input":{"command":"'"$p"'"}}' \
+           '{"command":"ls","tool_name":"Bash","tool_input":{"command":"'"$p"'"}}' \
+           '{"tool_name":"Bash","tool_input":{"comm\u0061nd":"'"$p"'"}}' \
+           '{"tool_name":"Bash","tool_input":{"\u0063ommand":"'"$p"'"}}' \
+           '{"tool_name":"B\u0061sh","tool_input":{"command":"'"$p"'"}}' \
+           '{"tool_name":"Bash","tool_input":{"tool_name":"Read","command":"'"$p"'"}}'; do
+    o=$(nojq_raw "$j")
+    [ "$(nojq_decision "$o")" = deny ] && pass "no jq, denied: $j" || fail "no jq, not denied: $j -> $o"
+  done
+done
+BIG=$(perl -e 'print "echo hi; " x 110000')
+nnow() { perl -MTime::HiRes=time -e 'printf "%.3f", time'; }
+for p in 'rm -rf ~' 'sudo rm -rf /' 'rm -rf /Users'; do
+  t0=$(nnow); o=$(nojq_raw '{"tool_name" : "Bash","tool_input":{"command":"'"$BIG"'\n'"$p"'"}}'); t1=$(nnow)
+  [ "$(nojq_decision "$o")" = deny ] && [ "$(echo "$t1 - $t0 < 4" | bc)" = 1 ] && pass "no jq, 1 MB with spaces around the colon: denied in $(echo "$t1 - $t0" | bc)s: $p" || fail "no jq, 1 MB spaced colon not denied: $p -> $(printf '%s' "$o" | cut -c1-120)"
+done
+for j in '{"tool_name":"Bash","tool_input":{"command":"ls -la","description":"run the command ls"}}' \
+         '{"tool_name":"Bash","tool_input":{"command":"ls","description":"command"}}' \
+         '{"tool_name":"Read","tool_input":{"file_path":"/tmp/x"}}' \
+         "$(printf '{\n  "tool_name" : "Bash",\n  "tool_input" : {\n    "command" : "git status"\n  }\n}')"; do
+  o=$(nojq_raw "$j")
+  case "$o" in *deny*) fail "no jq, false positive: $(printf '%s' "$j" | tr '\n' '~') -> $o" ;; *) pass "no jq, control runs: $(printf '%s' "$j" | tr '\n' '~')" ;; esac
+done
+o=$(nojq_raw '{"tool_name":"Bash","tool_input":{"description":"x"}}')
+[ "$(nojq_decision "$o")" = deny ] && pass "no jq: a Bash call with no command is denied" || fail "no jq, Bash without command: $o"
 echo "--- self-hosted without jq or curl: a visible warning, never silent ---"
 sysmsg() { printf '%s' "$1" | sed -n 's/.*"systemMessage":"\([^"]*\)".*/\1/p'; }
 fresh

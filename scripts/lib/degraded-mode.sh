@@ -847,53 +847,85 @@ axonflow_catastrophic_reason() {
 # axonflow_catastrophic_reason_nojq <hook_input_json>: the same check when jq
 # is missing, reading tool_name and command with sed (one-line hook JSON).
 axonflow_catastrophic_reason_nojq() {
-  local input="$1" tool cmd
-  # Raw hook JSON too long to read with sed in time: a Bash call is answered
-  # as too slow (denied without jq), any other tool is not read here.
-  if [ "${#input}" -gt $((AXONFLOW_CHECK_MAX_CMD_BYTES + 4096)) ]; then
-    case "$input" in
-      *'"tool_name":"Bash"'*|*'"tool_name": "Bash"'*) printf '%s' "$AXONFLOW_SLOW_RULE"; return 0 ;;
-      *) return 1 ;;
-    esac
-  fi
-  # The tool name from a copy with line breaks flattened (pretty-printed hook
-  # JSON breaks lines between keys); the command from the input as sent.
-  tool=$(printf '%s' "$input" | tr '\n\r\t' '   ' | sed -n -E 's/.*"tool_name"[[:space:]]*:[[:space:]]*"([^"]*)".*/\1/p' | head -1)
-  [ "$tool" = "Bash" ] || return 1
-  cmd=$(printf '%s' "$input" | _axonflow_json_command)
-  case "$cmd" in
-    NONE) return 1 ;;
-    OK$'\n'*) cmd="${cmd:3}" ;;
+  local input="$1" r tool cmd
+  # One fail-closed reading of the hook JSON (_axonflow_json_command): what
+  # it cannot read for sure is denied, whatever the tool.
+  r=$(printf '%s' "$input" | _axonflow_json_command)
+  case "${r:0:4}" in
+    "OK  "|NONE|"BIG ") ;;
     *) printf '%s' "a command that cannot be read without jq"; return 0 ;;
   esac
+  tool="${r:4:64}"; tool="${tool%% *}"
+  case "$tool" in Bash) ;; *) return 1 ;; esac
+  # Raw hook JSON too long to read in time: a shell call is answered as too
+  # slow (denied without jq).
+  if [ "${r:0:4}" = "BIG " ]; then printf '%s' "$AXONFLOW_SLOW_RULE"; return 0; fi
+  # A shell call with no command it can read is denied too.
+  if [ "${r:0:4}" = NONE ]; then printf '%s' "a command that cannot be read without jq"; return 0; fi
+  cmd="${r:69}"
   [ -n "$cmd" ] || return 1
   _axonflow_catastrophic_reason_depth 0 "$cmd"
 }
 
-# _axonflow_json_command: stdin is hook JSON; prints "OK", a newline and the
-# value of its first "command" key, decoded the way jq would (\n \t \" \\ \/
-# \b \f and \uXXXX; \r is read as a line break, so a carriage return cannot
-# hide a second command). It prints "NONE" when there is no such key, and
-# "BAD" when the value cannot be read for sure: not a string, never closed,
-# a raw control character inside it (invalid JSON, which a line-based reader
-# splits), an unknown escape or \u0000. Linear: one split, one pass.
+# _axonflow_json_command: stdin is hook JSON. One pass over every string in
+# it, reading which strings are keys. It prints a 4-character status, then
+# (unless BAD) the tool name in 64 characters (space-padded, "?" when
+# longer), a newline and, for OK, the value of the "command" key decoded the
+# way jq would (\n \t \" \\ \/ \b \f and \uXXXX; \r is read as a line break,
+# so a carriage return cannot hide a second command).
+#   "OK  "  one "command" key, its value a string read for sure;
+#   "NONE"  no "command" key;
+#   "BIG "  the input is over AXONFLOW_CHECK_MAX_CMD_BYTES + 4096: the
+#           command is not decoded (the caller denies a shell call);
+#   "BAD "  anything that a jq reading could take differently: a second
+#           "command" or "tool_name" key anywhere (jq takes the last; this
+#           reader cannot tell which is .tool_input's), a backslash in any key
+#           or in the tool name (escaped letters), a raw control character in
+#           any string (invalid JSON, which a line-based reader would split),
+#           a value that is not a string, an unclosed string, an unknown
+#           escape or \u0000.
+# Linear: the input is split on '"' once; each part is checked with one
+# regex; only the command value is decoded character by character.
 _axonflow_json_command() {
-  LC_ALL=C awk 'BEGIN { RS = "\001" }
+  LC_ALL=C awk -v lim=$((AXONFLOW_CHECK_MAX_CMD_BYTES + 4096)) 'BEGIN { RS = "\001" }
   { s = s (NR > 1 ? "\001" : "") $0 }
+  function bad() { printf "BAD "; exit }
+  # A part that ends in an odd run of backslashes escapes the quote after it.
+  function esc(x) { return match(x, /\\+$/) && RLENGTH % 2 == 1 }
   END {
-    k = index(s, "\"command\"")
-    if (!k) { print "NONE"; exit }
-    n = split(s, c, ""); i = k + 9
-    while (i <= n && (c[i] == " " || c[i] == "\t" || c[i] == "\n" || c[i] == "\r")) i++
-    if (c[i] != ":") { print "BAD"; exit }
-    i++
-    while (i <= n && (c[i] == " " || c[i] == "\t" || c[i] == "\n" || c[i] == "\r")) i++
-    if (c[i] != "\"") { print "BAD"; exit }
-    i++; p = 0; closed = 0
+    # A regex separator: split() in this awk on a one-character string also
+    # breaks at every newline.
+    np = split(s, q, /"/)
+    k = 2; nc = 0; nt = 0
+    while (k <= np) {
+      st = k; bs = 0
+      while (k < np && esc(q[k])) { bs = 1; k++ }
+      if (k >= np) bad()
+      for (m = st; m <= k; m++) {
+        if (match(q[m], /[\001-\037\177]/)) bad()
+        if (index(q[m], "\\")) bs = 1
+      }
+      if (match(q[k + 1], /^[ \t\n\r]*:/)) {
+        if (bs) bad()
+        if (q[k] == "command") { nc++; cv = (match(q[k + 1], /^[ \t\n\r]*:[ \t\n\r]*$/) ? k + 2 : 0) }
+        if (q[k] == "tool_name") { nt++; tv = (match(q[k + 1], /^[ \t\n\r]*:[ \t\n\r]*$/) ? k + 2 : 0) }
+      }
+      k += 2
+    }
+    if (nc > 1 || nt > 1) bad()
+    tool = ""
+    if (nt) {
+      if (!tv || esc(q[tv]) || index(q[tv], "\\")) bad()
+      tool = q[tv]; if (length(tool) > 64) tool = "?"
+    }
+    if (!nc) { printf "NONE%-64s\n", tool; exit }
+    if (!cv) bad()
+    if (length(s) > lim) { printf "BIG %-64s\n", tool; exit }
+    v = q[cv]; m = cv
+    while (esc(q[m])) { m++; v = v "\"" q[m] }
+    n = split(v, c, ""); i = 1; p = 0
     while (i <= n) {
       ch = c[i]
-      if (ch == "\"") { closed = 1; break }
-      if (ch < " " || ch == "\177") { print "BAD"; exit }
       if (ch != "\\") { o[++p] = ch; i++; continue }
       e = c[i + 1]
       if (e == "n" || e == "r") ch = "\n"
@@ -901,20 +933,19 @@ _axonflow_json_command() {
       else if (e == "\"" || e == "\\" || e == "/") ch = e
       else if (e == "b" || e == "f") ch = " "
       else if (e == "u") {
-        v = 0
+        x = 0
         for (j = 2; j <= 5; j++) {
           h = index("0123456789abcdef", tolower(c[i + j]))
-          if (!h) { print "BAD"; exit }
-          v = v * 16 + h - 1
+          if (!h) bad()
+          x = x * 16 + h - 1
         }
-        if (v == 0) { print "BAD"; exit }
-        ch = (v == 13) ? "\n" : (v < 128 ? sprintf("%c", v) : "?")
+        if (x == 0) bad()
+        ch = (x == 13) ? "\n" : (x < 128 ? sprintf("%c", x) : "?")
         i += 4
-      } else { print "BAD"; exit }
+      } else bad()
       o[++p] = ch; i += 2
     }
-    if (!closed) { print "BAD"; exit }
-    print "OK"
+    printf "OK  %-64s\n", tool
     for (j = 1; j <= p; j++) printf "%s", o[j]
   }'
 }
