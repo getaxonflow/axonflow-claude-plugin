@@ -343,6 +343,7 @@ nojq_decision() { printf '%s' "$1" | sed -n 's/.*"permissionDecision":"\([a-z]*\
 fresh
 o=$(nojq_pre 'sudo rm -rf "$HOME"')
 [ "$(nojq_decision "$o")" = deny ] && pass "without jq the seatbelt still denies" || fail "no-jq seatbelt: $o"
+case "$o" in *"axonflow/seatbelt-off"*) pass "without jq the deny text keeps its hyphens (seatbelt-off)" ;; *) fail "no-jq deny text lost a hyphen: $o" ;; esac
 o=$(nojq_pre 'ls -la' AXONFLOW_ENDPOINT=http://127.0.0.1:1)
 case "$o" in *deny*) fail "no-jq false positive: $o" ;; *) pass "without jq an ordinary command is not denied by the seatbelt" ;; esac
 # Self-hosted, so only the seatbelt can deny here (Hosted without jq denies every call).
@@ -369,6 +370,12 @@ o=$(nojq_pre 'sudo rm -rf "$HOME"' AXONFLOW_ENDPOINT=http://127.0.0.1:1)
 [ "$(nojq_decision "$o")" = deny ] && pass "no jq: the seatbelt still denies after the warning" || fail "no jq: seatbelt after warning: $o"
 o=$(printf '%s' '{"tool_name":"Bash","tool_input":{"command":"ls"},"session_id":"s-nd2"}' | env -i HOME="$T/h" PATH="$S/nojq" AXONFLOW_ENDPOINT=http://127.0.0.1:1 /bin/bash "$PRE" 2>/dev/null)
 case "$(sysmsg "$o")" in *"jq is not installed"*) pass "no jq: a new session is warned again" ;; *) fail "no jq: new session not warned: $o" ;; esac
+# Session ids with "." or ":": each is its own session, never the shared
+# "no session" key, so the second one is warned too.
+for sid in conv.1:a conv.2:b; do
+  o=$(printf '{"tool_name":"Bash","tool_input":{"command":"ls"},"session_id":"%s"}' "$sid" | env -i HOME="$T/h" PATH="$S/nojq" AXONFLOW_ENDPOINT=http://127.0.0.1:1 /bin/bash "$PRE" 2>/dev/null)
+  case "$(sysmsg "$o")" in *"jq is not installed"*) pass "no jq: session $sid is warned on its first call" ;; *) fail "no jq: session $sid not warned: $o" ;; esac
+done
 
 # A PATH with every trusted tool but curl (jq included).
 mkdir -p "$S/nocurl"; : > "$S/nocurl/.path-only"

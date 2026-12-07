@@ -219,7 +219,9 @@ esac
 # already answered), with a warning once per session and a short reminder
 # every Nth call: never silently.
 if ! command -v jq &>/dev/null; then
-  _AXF_SID=$(printf '%s' "$INPUT" | sed -n 's/.*"session_id"[[:space:]]*:[[:space:]]*"\([A-Za-z0-9_-]*\)".*/\1/p' | head -1)
+  # Any id (axonflow_degraded_notice_due keeps only its safe characters), so
+  # an id with "." or ":" is not mistaken for "no session".
+  _AXF_SID=$(printf '%s' "$INPUT" | sed -n 's/.*"session_id"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -1)
   case "$(axonflow_degraded_notice_due missing_dependency "$_AXF_SID")" in
     full) _AXF_MSG=$(axonflow_nodeps_message jq) ;;
     short) _AXF_MSG=$(axonflow_nodeps_reminder jq) ;;
