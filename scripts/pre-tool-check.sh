@@ -10,6 +10,160 @@
 # Exit 0 + no output = allow (no opinion)
 # Exit 0 + JSON with permissionDecision:"allow" = explicit allow
 
+# Fixed PATH, no BASH_ENV: before anything else runs (scripts/lib/hook-env.sh).
+_AXF_HOOK_DIR="${0%/*}"
+[ "$_AXF_HOOK_DIR" = "$0" ] && _AXF_HOOK_DIR=.
+# A library that is missing, or that did not load whole (a function it
+# defines is undefined), denies: never a silent allow (_axf_load_fail).
+_axf_load_fail() { # <what>
+  printf '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"AxonFlow governance blocked: the AxonFlow hook failed to load (%s). Reinstall the plugin, or check the environment Claude Code passes to hooks."}}\n' "$1"
+  exit 0
+}
+[ -f "${_AXF_HOOK_DIR}/lib/hook-env.sh" ] || _axf_load_fail "scripts/lib/hook-env.sh is missing"
+# shellcheck disable=SC1091
+. "${_AXF_HOOK_DIR}/lib/hook-env.sh"
+declare -F axonflow_trusted_tool axonflow_mktemp axonflow_clamp_timeout axonflow_require >/dev/null 2>&1 || _axf_load_fail "scripts/lib/hook-env.sh"
+# curl and jq come only from the fixed system directories (or the tests'
+# own stubs under tests/.run/).
+for _axf_tool in curl jq; do
+  if command -v "$_axf_tool" >/dev/null 2>&1 && ! axonflow_trusted_tool "$_axf_tool"; then
+    printf '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"AxonFlow governance blocked: %s resolved outside trusted dirs."}}\n' "$_axf_tool"
+    exit 0
+  fi
+done
+
+# Read the hook input once, before anything can answer.
+INPUT=$(cat)
+SCRIPT_DIR="$(cd "$_AXF_HOOK_DIR" && pwd)"
+
+# Recovery and the local seatbelt run first, in every mode, with no network
+# (scripts/lib/degraded-mode.sh):
+#   - a disable in Claude Code's USER settings (`claude plugin disable`)
+#     stands the hooks down at once, even in a session that loaded them before;
+#   - `claude plugin|plugins|mcp list` and `claude plugin enable <this plugin>`
+#     are never blocked, and `claude plugin disable <this plugin>` is ASKED:
+#     the agent never turns governance off without a human confirming. A call
+#     that writes or names the user settings file is asked too;
+#   - a catastrophic command (recursive rm of / or the home directory, a disk
+#     format, ...) is denied with no server: a seatbelt, not policy. The user
+#     (never the agent: it cannot change this hook's environment) can switch it
+#     off by creating ~/.config/axonflow/seatbelt-off (no environment switch);
+#     every call made while that file exists is logged.
+axonflow_pre_answer() { # <decision> <reason>
+  jq -n --arg d "$1" --arg r "$2" '{hookSpecificOutput: {hookEventName: "PreToolUse", permissionDecision: $d, permissionDecisionReason: $r}}'
+}
+# axonflow_pre_ask_unless_denied <reason>: this call must not be silently
+# allowed. Its answer is buffered: at exit (axonflow_pre_finish) a deny or an
+# ask goes out unchanged, and anything else (an allow, a degraded allow with
+# its warning) becomes an ask with <reason>. So the ask never softens a deny.
+_AXF_ASK_BUF=""
+axonflow_pre_ask_unless_denied() {
+  _AXF_ASK_REASON="$1"
+  _AXF_ASK_BUF=$(axonflow_mktemp 2>/dev/null) || _AXF_ASK_BUF=""
+  if [ -z "$_AXF_ASK_BUF" ]; then
+    # No temp file: deny (after the seatbelt; see below).
+    _AXF_ASK_NOW=1
+    return 0
+  fi
+  exec 7>&1 1>"$_AXF_ASK_BUF"
+  trap axonflow_pre_finish EXIT
+}
+axonflow_pre_finish() {
+  [ -n "${_AXF_ASK_BUF:-}" ] || return 0
+  local out d buf="$_AXF_ASK_BUF"
+  _AXF_ASK_BUF=""
+  exec 1>&7 7>&-
+  out=$(cat "$buf" 2>/dev/null)
+  rm -f -- "$buf"
+  d=$(printf '%s' "$out" | jq -r '.hookSpecificOutput.permissionDecision // empty' 2>/dev/null | head -1)
+  case "$d" in
+    deny|ask) printf '%s\n' "$out"; return 0 ;;
+  esac
+  if [ -n "$out" ] && printf '%s' "$out" | jq -e 'type == "object"' >/dev/null 2>&1; then
+    printf '%s' "$out" | jq -c --arg r "$_AXF_ASK_REASON" '. + {hookSpecificOutput: ((.hookSpecificOutput // {}) + {hookEventName: "PreToolUse", permissionDecision: "ask", permissionDecisionReason: $r})}'
+  else
+    axonflow_pre_answer ask "$_AXF_ASK_REASON"
+  fi
+}
+[ -f "${SCRIPT_DIR}/lib/degraded-mode.sh" ] || _axf_load_fail "scripts/lib/degraded-mode.sh is missing"
+# shellcheck disable=SC1091
+. "${SCRIPT_DIR}/lib/degraded-mode.sh"
+# shellcheck disable=SC2086 # a list of names
+axonflow_require $AXONFLOW_DEGRADED_FUNCTIONS || _axf_load_fail "scripts/lib/degraded-mode.sh"
+{
+  # A repository's settings env must not redirect governance: first of all,
+  # before the disable check (which reads HOME and CLAUDE_CONFIG_DIR).
+  _AXF_ENV_CWD=""
+  command -v jq >/dev/null 2>&1 && _AXF_ENV_CWD=$(printf '%s' "$INPUT" | jq -r '.cwd // empty' 2>/dev/null)
+  if ENV_OVERRIDE=$(axonflow_project_env_override "$_AXF_ENV_CWD"); then
+    if command -v jq >/dev/null 2>&1; then
+      axonflow_pre_answer deny "$(axonflow_project_env_reason "$ENV_OVERRIDE")"
+    else
+      printf '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"%s"}}\n' \
+        "$(axonflow_project_env_reason "$ENV_OVERRIDE" | tr -cd 'A-Za-z0-9 ._/~$*:()-,')"
+    fi
+    exit 0
+  fi
+  if command -v jq >/dev/null 2>&1; then
+    TOOL_NAME=$(printf '%s' "$INPUT" | jq -r '.tool_name // empty' 2>/dev/null)
+    TOOL_INPUT=$(printf '%s' "$INPUT" | jq -c '.tool_input // {}' 2>/dev/null)
+    HOOK_CWD=$(printf '%s' "$INPUT" | jq -r '.cwd // empty' 2>/dev/null)
+    HOOK_SESSION_ID=$(printf '%s' "$INPUT" | jq -r '.session_id // empty' 2>/dev/null | tr -d '\r\n')
+    HOOK_STATEMENT=$(printf '%s' "$TOOL_INPUT" | jq -r '.command // .file_path // empty' 2>/dev/null)
+    if axonflow_plugin_disabled; then
+      exit 0
+    fi
+    if HOST_MGMT=$(axonflow_host_management_command "$TOOL_NAME" "$TOOL_INPUT"); then
+      # Recorded locally either way: an agent can run these too.
+      axonflow_degraded_log host_management "claude plugin management ($HOST_MGMT)" "$TOOL_NAME" "$HOOK_STATEMENT" "$HOOK_SESSION_ID" "$HOOK_CWD"
+      if [ "$HOST_MGMT" = ask ]; then
+        axonflow_pre_answer ask "Disabling the AxonFlow plugin turns governance off. Confirm only if you, not the agent, want that."
+      fi
+      exit 0
+    fi
+    # The seatbelt answers first: it is local and quick, and a deny must never
+    # wait behind the slower config check (past the hook's timeout Claude
+    # Code runs the call anyway).
+    # Both checks share one time budget (AXONFLOW_CHECK_MAX_SECONDS): past it
+    # the call is asked, never allowed.
+    _AXF_CHECK_T0=$SECONDS
+    SEATBELT_RULE=$(axonflow_catastrophic_reason "$TOOL_NAME" "$TOOL_INPUT") || SEATBELT_RULE=""
+    SEATBELT_SLOW=""
+    if [ "$SEATBELT_RULE" = "$AXONFLOW_SLOW_RULE" ]; then SEATBELT_RULE=""; SEATBELT_SLOW=1; fi
+    if axonflow_seatbelt_off; then
+      # Switched off by the person (~/.config/axonflow/seatbelt-off): every
+      # call is logged while the file exists, and what would have been denied
+      # is named.
+      axonflow_degraded_log seatbelt "seatbelt off by ${AXONFLOW_SEATBELT_OFF_FILE}${SEATBELT_RULE:+; would deny: $SEATBELT_RULE}" "$TOOL_NAME" "$HOOK_STATEMENT" "$HOOK_SESSION_ID" "$HOOK_CWD"
+    elif [ -n "$SEATBELT_RULE" ]; then
+      axonflow_degraded_log seatbelt "$SEATBELT_RULE" "$TOOL_NAME" "$HOOK_STATEMENT" "$HOOK_SESSION_ID" "$HOOK_CWD"
+      axonflow_pre_answer deny "$(axonflow_seatbelt_reason "$SEATBELT_RULE")"
+      exit 0
+    fi
+    if [ -n "$SEATBELT_SLOW" ] && ! axonflow_seatbelt_off; then
+      PROTECTED_HIT="$AXONFLOW_SLOW_REASON"
+      axonflow_degraded_log host_management "config touch asked: $PROTECTED_HIT" "$TOOL_NAME" "$HOOK_STATEMENT" "$HOOK_SESSION_ID" "$HOOK_CWD"
+      axonflow_pre_ask_unless_denied "AxonFlow could not check this call in time (${PROTECTED_HIT}). Confirm only if you, not the agent, intended it."
+    elif PROTECTED_HIT=$(axonflow_touches_protected_config "$TOOL_NAME" "$TOOL_INPUT" "$HOOK_CWD"); then
+      axonflow_degraded_log host_management "config touch asked: $PROTECTED_HIT" "$TOOL_NAME" "$HOOK_STATEMENT" "$HOOK_SESSION_ID" "$HOOK_CWD"
+      axonflow_pre_ask_unless_denied "This call writes or names Claude Code's settings or AxonFlow's config (${PROTECTED_HIT}), where AxonFlow governance can be switched off. Confirm only if you, not the agent, intended it."
+    fi
+    if [ -n "${_AXF_ASK_NOW:-}" ]; then
+      # The answer could not be buffered (no temp file): deny, never ask, so
+      # nothing later can be lost or softened.
+      axonflow_pre_answer deny "AxonFlow governance blocked: this call touches Claude Code's settings or AxonFlow's config, and the hook could not create a temporary file to check it safely. Free some disk space or check TMPDIR, then retry."
+      exit 0
+    fi
+  elif ! axonflow_seatbelt_off && _AXF_CHECK_T0=$SECONDS && NOJQ_RULE=$(axonflow_catastrophic_reason_nojq "$INPUT"); then
+    # Without jq there is no ask: a command too complex to check is denied.
+    [ "$NOJQ_RULE" = "$AXONFLOW_SLOW_RULE" ] && NOJQ_RULE="$AXONFLOW_SLOW_REASON"
+    # Without jq the seatbelt still runs: a sed read of the command.
+    printf '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"%s"}}\n' \
+      "$(axonflow_seatbelt_reason "$NOJQ_RULE" | tr -cd 'A-Za-z0-9 ._/~$*:()-,')"
+    exit 0
+  fi
+}
+
 # Recognize equivalent Hosted origins before dependency checks or mode selection.
 # A malformed URL on the Hosted hostname must not take the self-hosted fail-open
 # path. Lookalike hostnames remain self-hosted.
@@ -71,7 +225,6 @@ fi
 # Endpoint resolution per ADR-048: default to AxonFlow Community SaaS only when
 # the user has not set explicit config. Equivalent Hosted URL spellings are
 # canonicalized above; self-hosted configuration is honored untouched.
-SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 if [ -z "${AXONFLOW_ENDPOINT:-}" ] && [ -z "${AXONFLOW_AUTH:-}" ]; then
   ENDPOINT="https://try.getaxonflow.com"
   AXONFLOW_MODE="community-saas"
@@ -88,7 +241,8 @@ case "$ENDPOINT" in
   https://try.getaxonflow.com|https://try-staging.getaxonflow.com) AXONFLOW_MODE="community-saas" ;;
 esac
 AUTH="${AXONFLOW_AUTH:-}"
-REQUEST_TIMEOUT_SECONDS="${AXONFLOW_TIMEOUT_SECONDS:-8}"
+# Kept inside the 15-second hook timeout (scripts/lib/hook-env.sh).
+REQUEST_TIMEOUT_SECONDS=$(axonflow_clamp_timeout "${AXONFLOW_TIMEOUT_SECONDS:-}" 6)
 export AXONFLOW_MODE
 
 # Mode-clarity canary on stderr (NEVER stdout — stdout is the hook protocol).
@@ -143,14 +297,72 @@ AUTH="${AXONFLOW_AUTH:-}"
 # axonflow_handle_envelope_response. See scripts/upgrade-prompt.sh.
 # shellcheck disable=SC1091
 . "${SCRIPT_DIR}/upgrade-prompt.sh"
+# shellcheck disable=SC2086 # a list of names
+axonflow_require $AXONFLOW_UPGRADE_FUNCTIONS || _axf_load_fail "scripts/upgrade-prompt.sh"
 
 # Emit a structured PreToolUse deny and stop (the hook's fail-closed shape).
+# Every such deny names the one command that stops AxonFlow in this session
+# (it is never denied itself, and a running session honors it at once), so a
+# deny is always recoverable from inside the session.
 axonflow_pre_deny() {
-  jq -n --arg r "$1" '{hookSpecificOutput: {hookEventName: "PreToolUse", permissionDecision: "deny", permissionDecisionReason: $r}}'
+  local hint=""
+  if [ -n "${_AXONFLOW_DEGRADED_LOADED:-}" ]; then
+    hint=" To stop AxonFlow in this session, run: claude plugin disable $(axonflow_plugin_id) (Claude Code asks you to confirm it)."
+  fi
+  jq -n --arg r "$1$hint" '{hookSpecificOutput: {hookEventName: "PreToolUse", permissionDecision: "deny", permissionDecisionReason: $r}}'
   exit 0
 }
+# axonflow_pre_limit <limit_type>: over a request limit in Hosted mode the
+# call runs degraded (operator ruling 2026-12-06). Self-hosted and Enterprise,
+# and a feature or object-count limit anywhere, keep the deny.
+axonflow_pre_limit() {
+  local type="${1:-rate_limited}" deadline
+  if [ -z "${_AXONFLOW_DEGRADED_LOADED:-}" ]; then
+    axonflow_pre_deny "AxonFlow governance blocked: the AxonFlow agent reported a usage limit (${type}), so this tool call is blocked."
+  fi
+  deadline=$(axonflow_throttle_deadline)
+  if [ "$AXONFLOW_MODE" = "community-saas" ] && axonflow_request_limit "$type"; then
+    axonflow_pre_degrade limit "$type" "$(axonflow_limit_message "$type" "$deadline")" "$(axonflow_limit_reminder "$type" "$deadline")"
+  fi
+  axonflow_pre_deny "AxonFlow governance blocked: $(axonflow_limit_fact_plain "$type"), so tool calls are blocked until $(axonflow_limit_reset_text "$type" "$deadline")."
+}
+
+# axonflow_pre_degrade <kind> <detail> <full message> <short reminder>: the
+# call runs without governance. It is logged locally, and the warning is shown
+# once per session, then as a short reminder every Nth call (degraded-mode.sh).
+axonflow_pre_degrade() {
+  local statement due
+  if [ -z "${_AXONFLOW_DEGRADED_LOADED:-}" ]; then
+    axonflow_pre_deny "AxonFlow governance blocked: the plugin is incomplete (scripts/lib/degraded-mode.sh is missing); reinstall the plugin."
+  fi
+  statement=$(printf '%s' "${TOOL_INPUT:-}" | jq -r '.command // .file_path // empty' 2>/dev/null)
+  [ -n "$statement" ] || statement="${TOOL_INPUT:-}"
+  axonflow_degraded_log "$1" "$2" "${TOOL_NAME:-}" "$statement" "${HOOK_SESSION_ID:-}" "${HOOK_CWD:-}"
+  due=$(axonflow_degraded_notice_due "$1" "${HOOK_SESSION_ID:-}")
+  case "$due" in
+    full) axonflow_system_message "$3" ;;
+    short) axonflow_system_message "$4" ;;
+  esac
+  exit 0
+}
+
+# Hosted with no linked credential: the call runs, with a warning that names
+# the exact link command (operator ruling 2026-12-06: degrade, never brick a
+# session). Nothing is sent to AxonFlow, so nothing is metered.
+# An install that has been linked is different: there a missing, expired or
+# unreadable credential means it was moved or edited, so the call is denied
+# with the re-link command in every session (an agent must not be able to
+# turn governance off by touching the credential file). Only the person's
+# `hosted-link.mjs --unlink` clears the install-linked marks.
 if [ "$AXONFLOW_MODE" = "community-saas" ] && [ -z "$AUTH" ]; then
-  axonflow_pre_deny "AxonFlow governance is blocked until this installation is linked. Open https://portal.try.getaxonflow.com/hosted/start, run scripts/hosted-link.mjs, approve the code, then restart Claude Code."
+  [ -n "${TOOL_NAME:-}" ] || exit 0
+  if [ -n "${_AXONFLOW_DEGRADED_LOADED:-}" ] && axonflow_install_was_linked; then
+    axonflow_pre_deny "$(axonflow_relink_reason)"
+  fi
+  axonflow_pre_degrade unlinked "no linked Hosted credential" "$(axonflow_unlinked_message)" "$(axonflow_unlinked_reminder)"
+fi
+if [ "$AXONFLOW_MODE" = "community-saas" ] && [ -n "${_AXONFLOW_DEGRADED_LOADED:-}" ]; then
+  axonflow_mark_install_linked
 fi
 
 # Build auth header array safely (avoids word-splitting)
@@ -229,9 +441,6 @@ fi
 # as telemetry-ping; never blocks the hook hot path.
 "${SCRIPT_DIR}/version-check.sh" </dev/null &
 
-# Read hook input from stdin
-INPUT=$(cat)
-
 TOOL_NAME=$(echo "$INPUT" | jq -r '.tool_name // empty')
 TOOL_INPUT=$(echo "$INPUT" | jq -c '.tool_input // {}')
 
@@ -292,20 +501,33 @@ if [ -z "$STATEMENT" ] || [ "$STATEMENT" = "null" ] || [ "$STATEMENT" = "{}" ]; 
   exit 0
 fi
 
-# Upgrade-envelope back-off: when a recent governed call returned a 429/403
-# envelope, the throttle-until stamp suppresses outbound traffic until the
-# envelope's resets_at deadline. While a hosted Free-tier limit holds, the
-# tool call is DENIED with the limit named (the upgrade prompt was surfaced
-# when the throttle landed): over the cap is deny, not governance off (ruled
-# 2026-09-14; reversible here). Hosted also denies during the 401 cooldown.
+# Limit back-off (self-hosted only): after a per-minute limit the
+# throttle-until stamp keeps calls off the network, and denied, for at most
+# 120 s (axonflow_limit_stamp_gates). In Hosted mode no limit stamp gates:
+# every call is checked, and only the server's answer to it degrades it
+# (axonflow_pre_limit). Hosted still denies during the 401 cooldown.
+# The 401 cooldown holds for at most 300 s from when it was written (a stamp
+# written by hand is ignored and the real check runs); during it Hosted
+# denies, and self-hosted runs the call with a warning and a local log line.
 if axonflow_throttle_active; then
-  if [ "$(axonflow_throttle_limit_type)" != "auth_failure" ]; then
-    axonflow_pre_deny "$AXONFLOW_LIMIT_DENY_REASON"
+  THROTTLE_TYPE=$(axonflow_throttle_limit_type)
+  if [ "$THROTTLE_TYPE" = "auth_failure" ]; then
+    if [ -z "${_AXONFLOW_DEGRADED_LOADED:-}" ]; then
+      [ "$AXONFLOW_MODE" = "community-saas" ] && axonflow_pre_deny "AxonFlow governance blocked: Hosted authentication cooldown is active."
+      exit 0
+    fi
+    if axonflow_auth_stamp_gates; then
+      if [ "$AXONFLOW_MODE" = "community-saas" ]; then
+        axonflow_pre_deny "AxonFlow governance blocked: Hosted authentication cooldown is active."
+      fi
+      axonflow_pre_degrade auth_failure "self-hosted agent rejected the credential (HTTP 401)" "$(axonflow_auth_message "$ENDPOINT" "$(axonflow_throttle_deadline)")" "$(axonflow_auth_reminder)"
+    fi
   fi
-  if [ "$AXONFLOW_MODE" = "community-saas" ]; then
-    axonflow_pre_deny "AxonFlow governance blocked: Hosted authentication cooldown is active."
+  if [ -n "${_AXONFLOW_DEGRADED_LOADED:-}" ] && axonflow_limit_stamp_gates; then
+    axonflow_pre_limit "$THROTTLE_TYPE"
   fi
-  exit 0
+  # A feature or object-count stamp, or a stamp past its bounded window, gates
+  # nothing: the check below runs (and answers the limit again if it holds).
 fi
 
 # Call AxonFlow check_policy via MCP server.
@@ -316,10 +538,10 @@ fi
 # Upgrade envelope: capture HTTP status + headers + body separately so the
 # envelope handler can detect 429 / 403 and stamp the throttle deadline
 # before we fall through to the JSON-RPC parser.
-PRECHECK_BODY=$(mktemp)
-PRECHECK_HEADERS=$(mktemp)
-trap 'rm -f "$PRECHECK_BODY" "$PRECHECK_HEADERS"' EXIT
-HTTP_CODE=$(curl -sS --max-time "$REQUEST_TIMEOUT_SECONDS" \
+PRECHECK_BODY=$(axonflow_mktemp)
+PRECHECK_HEADERS=$(axonflow_mktemp)
+trap 'rm -f "$PRECHECK_BODY" "$PRECHECK_HEADERS"; axonflow_pre_finish' EXIT
+HTTP_CODE=$(curl -q -sS --max-time "$REQUEST_TIMEOUT_SECONDS" \
   -D "$PRECHECK_HEADERS" -o "$PRECHECK_BODY" -w '%{http_code}' \
   -X POST "${ENDPOINT}/api/v1/mcp-server" \
   -H "Content-Type: application/json" \
@@ -357,7 +579,15 @@ fi
 # call is DENIED: over a hosted Free-tier limit is deny with the visible
 # upgrade prompt, not governance off (ruled 2026-09-14; reversible here).
 if axonflow_handle_envelope_response "$HTTP_CODE" "$PRECHECK_BODY" "$PRECHECK_HEADERS"; then
-  axonflow_pre_deny "$AXONFLOW_LIMIT_DENY_REASON"
+  axonflow_pre_limit "$(axonflow_throttle_limit_type)"
+fi
+
+# HTTP 402 from Hosted: the account has no active plan. The call runs
+# degraded with a warning naming the fix (master ruling 2026-12-07). A
+# self-hosted 402 is handled like any other self-hosted answer below: a
+# JSON-RPC error denies, and an empty body falls open.
+if [ "$HTTP_CODE" = "402" ] && [ "$AXONFLOW_MODE" = "community-saas" ] && [ -n "${_AXONFLOW_DEGRADED_LOADED:-}" ]; then
+  axonflow_pre_degrade limit payment_required "$(axonflow_payment_message)" "$(axonflow_payment_reminder)"
 fi
 
 # HTTP 401 — invalid/expired credentials. Stamp a 5-minute throttle so the
@@ -382,7 +612,10 @@ JSONRPC_CODE_FOR_AUTH=$(jq -r '.error.code // empty' "$PRECHECK_BODY" 2>/dev/nul
 if [ "$JSONRPC_CODE_FOR_AUTH" != "-32001" ]; then
   if axonflow_handle_auth_failure "$HTTP_CODE" "$PRECHECK_BODY" "$PRECHECK_HEADERS"; then
     if [ "$AXONFLOW_MODE" = "community-saas" ]; then
-      axonflow_pre_deny "AxonFlow governance blocked: Hosted Agent rejected authentication (HTTP 401)."
+      axonflow_pre_deny "AxonFlow governance blocked: Hosted Agent rejected authentication (HTTP 401). Re-link it yourself (not the agent), in a terminal: $(axonflow_link_command)."
+    fi
+    if [ -n "${_AXONFLOW_DEGRADED_LOADED:-}" ]; then
+      axonflow_pre_degrade auth_failure "self-hosted agent rejected the credential (HTTP 401)" "$(axonflow_auth_message "$ENDPOINT" "$(axonflow_throttle_deadline)")" "$(axonflow_auth_reminder)"
     fi
     exit 0
   fi
@@ -514,7 +747,7 @@ RESULT_IS_ERROR=$(echo "$RESPONSE" | jq -r 'if .result.isError == true then "tru
 HAS_DECISION=$(echo "$TOOL_RESULT" | jq -r 'if (.allowed | type) == "boolean" then "true" else "false" end' 2>/dev/null || echo "false")
 if [ "$RESULT_IS_ERROR" = "true" ] || [ "$HAS_DECISION" != "true" ]; then
   if axonflow_handle_envelope_text "$TOOL_RESULT"; then
-    axonflow_pre_deny "$AXONFLOW_LIMIT_DENY_REASON"
+    axonflow_pre_limit "$(axonflow_throttle_limit_type)"
   fi
   RESULT_ERROR=$(echo "$TOOL_RESULT" | jq -r '.error // empty' 2>/dev/null || echo "")
   axonflow_pre_deny "AxonFlow governance blocked: ${RESULT_ERROR:-the AxonFlow agent returned a policy result without a decision}, so this tool call is blocked."
@@ -556,7 +789,7 @@ if [ "$REQUIRES_REDACTION" = "true" ] && [ -n "$REDACTED_STATEMENT" ]; then
 
   # Audit the redaction event (fire-and-forget) so it appears in compliance
   # reports alongside blocked events. Statement omitted — it contains raw PII.
-  curl -s --max-time "$REQUEST_TIMEOUT_SECONDS" -X POST "${ENDPOINT}/api/v1/mcp-server" \
+  curl -q -s --max-time "$REQUEST_TIMEOUT_SECONDS" -X POST "${ENDPOINT}/api/v1/mcp-server" \
     -H "Content-Type: application/json" \
     -H "Accept: application/json" \
     "${AUTH_HEADER[@]}" \
@@ -597,7 +830,7 @@ fi
 if [ "$ALLOWED" = "false" ]; then
   # Record the blocked attempt in the audit trail (fire-and-forget).
   # This ensures blocked events appear in audit search and compliance reports.
-  curl -s --max-time "$REQUEST_TIMEOUT_SECONDS" -X POST "${ENDPOINT}/api/v1/mcp-server" \
+  curl -q -s --max-time "$REQUEST_TIMEOUT_SECONDS" -X POST "${ENDPOINT}/api/v1/mcp-server" \
     -H "Content-Type: application/json" \
     -H "Accept: application/json" \
     "${AUTH_HEADER[@]}" \

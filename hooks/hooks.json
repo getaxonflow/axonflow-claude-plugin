@@ -1,13 +1,24 @@
 {
   "description": "AxonFlow governance hooks — automatic policy enforcement, PII scanning, and audit trails for governed tool calls",
   "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/bin/bash -p \"${CLAUDE_PLUGIN_ROOT}/scripts/session-start.sh\"",
+            "timeout": 15
+          }
+        ]
+      }
+    ],
     "PreToolUse": [
       {
         "matcher": "Bash|Write|Edit|NotebookEdit|mcp__.*",
         "hooks": [
           {
             "type": "command",
-            "command": "${CLAUDE_PLUGIN_ROOT}/scripts/pre-tool-check.sh",
+            "command": "/bin/bash -p \"${CLAUDE_PLUGIN_ROOT}/scripts/pre-tool-check.sh\"",
             "timeout": 15
           }
         ]
@@ -19,7 +30,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "${CLAUDE_PLUGIN_ROOT}/scripts/post-tool-audit.sh",
+            "command": "/bin/bash -p \"${CLAUDE_PLUGIN_ROOT}/scripts/post-tool-audit.sh\"",
             "timeout": 15
           }
         ]

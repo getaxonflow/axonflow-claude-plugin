@@ -6,3 +6,6 @@ __pycache__/
 
 # OS
 .DS_Store
+
+# Test stubs on PATH (scripts/lib/hook-env.sh honors only tests/.run/)
+tests/.run/

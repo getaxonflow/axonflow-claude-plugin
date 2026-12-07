@@ -3,9 +3,9 @@
 **Asserts**, by firing the plugin's real hook scripts (`scripts/pre-tool-check.sh` and `scripts/post-tool-audit.sh`) with Claude Code's hook JSON on stdin against a real local AxonFlow stack in Community SaaS mode, with no mocks, stubs or recorded responses:
 
 1. **Under the Free per-minute limit the hooks govern as usual.** A freshly registered Free tenant's first tool calls are allowed by a real `check_policy` decision.
-2. **Over the limit, the pre hook blocks the tool call and names the limit** (a `hookSpecificOutput` object with `permissionDecision: "deny"` on stdout, exit 0). The upgrade prompt still prints on stderr (`[AxonFlow] Upgrade to Hosted Starter: ...`), and the back-off is stamped: `throttle-until` holds a future deadline and the limit's type, not the 401 credential pause.
-3. **The post hook's own check over the limit raises a governance alert** that tells the agent not to use output it could not check, instead of passing the output.
-4. **While the back-off holds, the pre hook keeps blocking and the post hook keeps alerting.**
+2. **Over the limit, the pre hook lets the tool call run, degraded** (operator ruling 2026-12-06): no deny; a `systemMessage` warning that names the limit and when it resets, with no tier wording; one line with `"kind":"limit"` in `~/.config/axonflow/degraded-audit.jsonl`; and the back-off stamped in `throttle-until` with the limit's type, not the 401 credential pause.
+3. **The post hook does not tell the agent to discard output over the limit.**
+4. **While the back-off holds, the pre hook keeps running degraded and logging, and the post hook stays silent**, so nothing more is sent or metered.
 
 The limit is reached by the hooks' own MCP calls. Before the fix this leg ships with, both hooks read the limit's answer as an allow, so tool calls over the limit ran ungoverned with nothing shown.
 

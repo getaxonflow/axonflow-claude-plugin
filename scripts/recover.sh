@@ -69,7 +69,7 @@ SCRIPT_DIR="${SCRIPT_DIR:-$(cd "$(dirname "$0")" && pwd)}"
 . "${SCRIPT_DIR}/client-header.sh"
 
 if [ -n "${AXONFLOW_RECOVER_TEST_FORWARDED_FOR:-}" ]; then
-  HTTP_RESP=$(curl -sS --max-time 10 -X POST "${ENDPOINT}/api/v1/recover" \
+  HTTP_RESP=$(curl -q -sS --max-time 10 -X POST "${ENDPOINT}/api/v1/recover" \
     -H "Content-Type: application/json" \
     -H "Accept: application/json" \
     -H "X-Axonflow-Client: ${AXONFLOW_CLIENT_HEADER}" \
@@ -77,7 +77,7 @@ if [ -n "${AXONFLOW_RECOVER_TEST_FORWARDED_FOR:-}" ]; then
     -d "$REQ_BODY" \
     -w "\n%{http_code}" 2>/dev/null)
 else
-  HTTP_RESP=$(curl -sS --max-time 10 -X POST "${ENDPOINT}/api/v1/recover" \
+  HTTP_RESP=$(curl -q -sS --max-time 10 -X POST "${ENDPOINT}/api/v1/recover" \
     -H "Content-Type: application/json" \
     -H "Accept: application/json" \
     -H "X-Axonflow-Client: ${AXONFLOW_CLIENT_HEADER}" \

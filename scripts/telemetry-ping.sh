@@ -203,7 +203,7 @@ SDK_VERSION=$(jq -r '.version // "unknown"' "$PLUGIN_DIR/.claude-plugin/plugin.j
 # --max-redirs 0 pins the other half: without -L curl does not follow at all,
 # and this stops a future -L from silently making the relayed values come from
 # whatever host the configured endpoint chose to point at (sdk-rust#89).
-HEALTH_RAW=$(curl -s -w '\n%{http_code}' --max-redirs 0 --max-time 2 -H "X-Axonflow-Client: ${AXONFLOW_CLIENT_HEADER}" "${ENDPOINT}/health" 2>/dev/null || printf '')
+HEALTH_RAW=$(curl -q -s -w '\n%{http_code}' --max-redirs 0 --max-time 2 -H "X-Axonflow-Client: ${AXONFLOW_CLIENT_HEADER}" "${ENDPOINT}/health" 2>/dev/null || printf '')
 HEALTH_CODE=$(printf '%s' "$HEALTH_RAW" | tail -n1)
 HEALTH_BODY=""
 case "$HEALTH_CODE" in
@@ -461,7 +461,7 @@ fi
 #
 # 000 is curl's own value when the request never produced a status at all
 # (connection refused, DNS failure, timeout), and it is not a delivery either.
-PING_HTTP_CODE=$(curl -s -o /dev/null -w '%{http_code}' --max-redirs 0 --max-time 3 -X POST "$CHECKPOINT_URL" \
+PING_HTTP_CODE=$(curl -q -s -o /dev/null -w '%{http_code}' --max-redirs 0 --max-time 3 -X POST "$CHECKPOINT_URL" \
   -H "Content-Type: application/json" \
   -d "$PAYLOAD" 2>/dev/null)
 case "$PING_HTTP_CODE" in

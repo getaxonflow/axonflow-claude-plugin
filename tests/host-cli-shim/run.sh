@@ -89,6 +89,9 @@ cp -p "$PLUGIN_DIR/hooks/hooks.json" "$PLUGIN_STAGE/hooks/" \
 # Stage every script (the manifest references them by name).
 cp -p "$PLUGIN_DIR/scripts"/*.sh "$PLUGIN_STAGE/scripts/"
 chmod +x "$PLUGIN_STAGE/scripts/"*.sh
+# And the libraries the hooks source (scripts/lib/hook-env.sh first).
+mkdir -p "$PLUGIN_STAGE/scripts/lib"
+cp -p "$PLUGIN_DIR/scripts/lib"/*.sh "$PLUGIN_STAGE/scripts/lib/"
 
 pass "plugin payload staged"
 
@@ -102,9 +105,18 @@ PLUGIN_NAME=$(jq -r '.name' "$PLUGIN_STAGE/.claude-plugin/plugin.json")
 PRE_HOOK_CMD=$(jq -r '.hooks.PreToolUse[0].hooks[0].command' "$PLUGIN_STAGE/hooks/hooks.json")
 POST_HOOK_CMD=$(jq -r '.hooks.PostToolUse[0].hooks[0].command' "$PLUGIN_STAGE/hooks/hooks.json")
 
-# Resolve ${CLAUDE_PLUGIN_ROOT} the same way the host does.
-PRE_HOOK_RESOLVED="${PRE_HOOK_CMD//\$\{CLAUDE_PLUGIN_ROOT\}/$PLUGIN_STAGE}"
-POST_HOOK_RESOLVED="${POST_HOOK_CMD//\$\{CLAUDE_PLUGIN_ROOT\}/$PLUGIN_STAGE}"
+# The hooks run as `/bin/bash -p "<script>"` (no BASH_ENV, no imported
+# functions). Resolve ${CLAUDE_PLUGIN_ROOT} the same way the host does.
+for _cmd in "$PRE_HOOK_CMD" "$POST_HOOK_CMD"; do
+  case "$_cmd" in
+    '/bin/bash -p "${CLAUDE_PLUGIN_ROOT}/'*'.sh"') pass "hook runs as /bin/bash -p: ${_cmd##*/}" ;;
+    *) fail "hook command is not /bin/bash -p \"<script>\": '$_cmd'" ;;
+  esac
+done
+PRE_HOOK_SCRIPT=$(printf '%s' "$PRE_HOOK_CMD" | grep -oE '\$\{CLAUDE_PLUGIN_ROOT\}/[^"]*')
+POST_HOOK_SCRIPT=$(printf '%s' "$POST_HOOK_CMD" | grep -oE '\$\{CLAUDE_PLUGIN_ROOT\}/[^"]*')
+PRE_HOOK_RESOLVED="${PRE_HOOK_SCRIPT//\$\{CLAUDE_PLUGIN_ROOT\}/$PLUGIN_STAGE}"
+POST_HOOK_RESOLVED="${POST_HOOK_SCRIPT//\$\{CLAUDE_PLUGIN_ROOT\}/$PLUGIN_STAGE}"
 
 [ -x "$PRE_HOOK_RESOLVED" ] && pass "PreToolUse hook resolves: $(basename "$PRE_HOOK_RESOLVED")" \
   || fail "PreToolUse hook not executable at '$PRE_HOOK_RESOLVED'"
@@ -168,7 +180,7 @@ fire_pretooluse() {
     AXONFLOW_TELEMETRY=off \
     AXONFLOW_LICENSE_TOKEN="${LICENSE_TOKEN:-}" \
     AXONFLOW_AUTH="${AXONFLOW_AUTH:-}" \
-    "$PRE_HOOK_RESOLVED" 2>/dev/null)
+    /bin/bash -p "$PRE_HOOK_RESOLVED" 2>/dev/null)
   echo "$out"
 }
 
@@ -182,7 +194,7 @@ fire_posttooluse() {
     AXONFLOW_TELEMETRY=off \
     AXONFLOW_LICENSE_TOKEN="${LICENSE_TOKEN:-}" \
     AXONFLOW_AUTH="${AXONFLOW_AUTH:-}" \
-    "$POST_HOOK_RESOLVED" 2>/dev/null)
+    /bin/bash -p "$POST_HOOK_RESOLVED" 2>/dev/null)
   echo "$out"
 }
 

@@ -243,6 +243,33 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(json.dumps(resp).encode())
             return
+        elif 'HTTP_429_MONTHLY' in statement:
+            # The Hosted MCP route's monthly cap: JSON-RPC -32043 on HTTP 429,
+            # the limit named only in X-Axonflow-Tier-Limit (no limit_type in
+            # the body; enterprise platform/agent/mcp_server_handler.go).
+            resp = {'jsonrpc': '2.0', 'id': body.get('id'), 'error': {'code': -32043, 'message': 'Monthly hosted governance allowance reached.'}}
+            self.send_response(429)
+            self.send_header('Content-Type', 'application/json')
+            self.send_header('X-Axonflow-Tier-Limit', 'monthly_governed_events')
+            self.end_headers()
+            self.wfile.write(json.dumps(resp).encode())
+            return
+        elif 'HTTP_429_PER_MINUTE' in statement:
+            # A per-minute limit envelope on HTTP 429 with Retry-After (a paid tenant's burst).
+            resp = {'error': 'Per-minute request limit reached.', 'limit_type': 'per_minute', 'tier': 'Hosted Starter', 'limit': 25}
+            self.send_response(429)
+            self.send_header('Content-Type', 'application/json')
+            self.send_header('Retry-After', '30')
+            self.end_headers()
+            self.wfile.write(json.dumps(resp).encode())
+            return
+        elif 'HTTP_429_PLAIN' in statement:
+            # A bare 429 with no envelope and no Retry-After.
+            self.send_response(429)
+            self.send_header('Content-Type', 'text/plain')
+            self.end_headers()
+            self.wfile.write(b'Too Many Requests')
+            return
         elif 'BLOCKED' in statement:
             # Policy blocks the command
             result_text = json.dumps({'allowed': False, 'block_reason': 'Test policy violation', 'policies_evaluated': 10})
@@ -449,12 +476,12 @@ if [ "${1:-}" = "--live" ]; then
     ((PASS++)) || true
 else
     OUTPUT=$(echo '{"tool_name":"Bash","tool_input":{"command":"AUTH_ERROR test"}}' | \
-        AXONFLOW_FAIL_OPEN_ON_AUTH_ERROR=1 "$PRE_HOOK" 2>/tmp/axonflow-breakglass-stderr.$$)
+        AXONFLOW_FAIL_OPEN_ON_AUTH_ERROR=1 "$PRE_HOOK" 2>${TMPDIR:-/tmp}/axonflow-breakglass-stderr.$$)
     EXIT_CODE=$?
     assert_eq "Exit code is 0 (break-glass allow)" "0" "$EXIT_CODE"
     assert_empty "No deny decision under break-glass (silent allow)" "$OUTPUT"
-    assert_contains "Loud stderr warning emitted" "$(cat /tmp/axonflow-breakglass-stderr.$$ 2>/dev/null)" "WITHOUT GOVERNANCE"
-    rm -f /tmp/axonflow-breakglass-stderr.$$
+    assert_contains "Loud stderr warning emitted" "$(cat ${TMPDIR:-/tmp}/axonflow-breakglass-stderr.$$ 2>/dev/null)" "WITHOUT GOVERNANCE"
+    rm -f ${TMPDIR:-/tmp}/axonflow-breakglass-stderr.$$
 fi
 
 echo ""
@@ -506,7 +533,8 @@ else
         XDG_CACHE_HOME="$TMP_CACHE_401" "$PRE_HOOK" 2>/dev/null)
     EXIT_CODE=$?
     assert_eq "Exit code is 0 (fall-open)" "0" "$EXIT_CODE"
-    assert_empty "No deny output (auth-storm throttle path runs)" "$OUTPUT"
+    assert_not_contains "No deny (auth-storm throttle path runs)" "$OUTPUT" '"deny"'
+    assert_contains "Self-hosted 401: the call runs with the warning" "$OUTPUT" "rejected this plugin's credential (HTTP 401)"
     assert_file_exists "throttle-until IS stamped on plain 401" \
         "$TMP_CACHE_401/axonflow/throttle-until"
     rm -rf "$TMP_CACHE_401"
@@ -580,59 +608,138 @@ else
     assert_contains "Decision is deny on an unknown JSON-RPC code" "$OUTPUT" '"deny"'
 fi
 
-# Over the Community SaaS Free-tier cap a tool call is DENIED, with the
-# upgrade prompt still printed (ruled 2026-09-14): a result without a boolean
-# 'allowed', a result with isError, the cap envelope on HTTP 429, and a
-# quota throttle all deny. The 401 auth_failure pause is unchanged.
-for trig in LIMIT_ENVELOPE_RESULT RESULT_NO_ALLOWED HTTP_429_ENVELOPE; do
+# Over a Hosted request limit a tool call RUNS degraded (operator ruling
+# 2026-12-06): no deny, one warning in systemMessage, a local log line, and
+# the throttle stamp. Each limit trigger runs twice: as Hosted (linked, the
+# default endpoint, and a curl shim that sends it to the mock) where it degrades,
+# and self-hosted against the mock where it keeps the deny. A result without
+# a boolean 'allowed' is not a limit and denies in both.
+# Under the plugin's tests/.run/: the only PATH entries the hooks keep.
+mkdir -p "$PLUGIN_DIR/tests/.run"
+HOSTED_SHIM=$(mktemp -d "$PLUGIN_DIR/tests/.run/hshim.XXXXXX")
+REAL_CURL=$(command -v curl)
+cat > "$HOSTED_SHIM/curl" <<SHIM
+#!/bin/bash
+args=()
+for a in "\$@"; do args+=("\${a//https:\/\/try.getaxonflow.com/$ENDPOINT}"); done
+exec "$REAL_CURL" "\${args[@]}"
+SHIM
+chmod +x "$HOSTED_SHIM/curl"
+hosted_hook() { # <hook> <json> <cache dir>: run a hook as linked Hosted, against the mock
+    mkdir -p "$3/config"
+    [ -f "$3/config/hosted-claude-code.json" ] || {
+        printf '{"tenant_id":"cs_00000000-0000-0000-0000-000000000000","secret":"%064d","endpoint":"https://try.getaxonflow.com","link_method":"portal-device","expires_at":"2999-01-01T00:00:00Z"}' 0 >"$3/config/hosted-claude-code.json"
+        chmod 600 "$3/config/hosted-claude-code.json"
+    }
+    printf '%s' "$2" | env -u AXONFLOW_ENDPOINT -u AXONFLOW_AUTH PATH="$HOSTED_SHIM:$PATH" \
+        AXONFLOW_TELEMETRY=off AXONFLOW_PLUGIN_VERSION_CHECK=off XDG_CACHE_HOME="$3" AXONFLOW_CONFIG_DIR="$3/config" "$1" 2>"$3/stderr"
+}
+for trig in LIMIT_ENVELOPE_RESULT RESULT_NO_ALLOWED HTTP_429_ENVELOPE HTTP_429_MONTHLY HTTP_429_PER_MINUTE HTTP_429_PLAIN; do
     echo ""
-    echo "--- PreToolUse: $trig → deny ---"
+    echo "--- PreToolUse: $trig ---"
     if [ "${1:-}" = "--live" ]; then
         echo "  SKIP: mock-only trigger"
         ((PASS++)) || true
         continue
     fi
     TMP_CAP=$(mktemp -d -t axonflow-cap.XXXXXX)
+    # Self-hosted first: a limit keeps the deny, with the plain fact.
     OUTPUT=$(echo "{\"tool_name\":\"Bash\",\"tool_input\":{\"command\":\"$trig test\"}}" | \
-        XDG_CACHE_HOME="$TMP_CAP" "$PRE_HOOK" 2>"$TMP_CAP/stderr")
-    EXIT_CODE=$?
-    assert_eq "Exit code is 0 (structured deny output)" "0" "$EXIT_CODE"
-    assert_contains "Decision is deny ($trig)" "$OUTPUT" '"deny"'
+        XDG_CACHE_HOME="$TMP_CAP" AXONFLOW_CONFIG_DIR="$TMP_CAP/config" "$PRE_HOOK" 2>/dev/null)
+    assert_contains "Self-hosted: still a deny ($trig)" "$OUTPUT" '"deny"'
     if [ "$trig" != "RESULT_NO_ALLOWED" ]; then
-        assert_contains "Limit prompt still prints ($trig)" "$(cat "$TMP_CAP/stderr")" "Daily governed-event limit reached on the Free tier (limit 25)"
-        assert_not_contains "Server upsell wording not relayed ($trig)" "$(cat "$TMP_CAP/stderr")" "W3Y-TEST-WORDING"
-        assert_file_exists "throttle-until stamped ($trig)" "$TMP_CAP/axonflow/throttle-until"
+        assert_contains "Self-hosted: the deny names the limit ($trig)" "$OUTPUT" "tool calls are blocked until"
+        assert_not_contains "Self-hosted: no Free-tier wording ($trig)" "$OUTPUT" "Free-tier"
     fi
+    rm -rf "$TMP_CAP"; TMP_CAP=$(mktemp -d -t axonflow-cap.XXXXXX)
+    OUTPUT=$(hosted_hook "$PRE_HOOK" "{\"tool_name\":\"Bash\",\"tool_input\":{\"command\":\"$trig test\"}}" "$TMP_CAP")
+    EXIT_CODE=$?
+    assert_eq "Exit code is 0" "0" "$EXIT_CODE"
+    if [ "$trig" = "RESULT_NO_ALLOWED" ]; then
+        assert_contains "Decision is deny ($trig: no decision is not a limit)" "$OUTPUT" '"deny"'
+    else
+        assert_not_contains "No deny over a limit ($trig)" "$OUTPUT" '"deny"'
+        assert_contains "Degraded warning shown ($trig)" "$(echo "$OUTPUT" | jq -r '.systemMessage // empty')" "AxonFlow governance is OFF until"
+        assert_not_contains "No Free-tier wording ($trig)" "$OUTPUT" "Free-tier"
+        assert_file_exists "throttle-until stamped ($trig)" "$TMP_CAP/axonflow/throttle-until"
+        assert_contains "Degraded call logged locally ($trig)" "$(cat "$TMP_CAP/config/degraded-audit.jsonl" 2>/dev/null)" '"kind":"limit"'
+    fi
+    case "$trig" in
+        LIMIT_ENVELOPE_RESULT|HTTP_429_ENVELOPE)
+            assert_contains "Limit prompt still prints ($trig)" "$(cat "$TMP_CAP/stderr")" "Daily governed-event limit reached (limit 25)"
+            assert_not_contains "Server upsell wording not relayed ($trig)" "$(cat "$TMP_CAP/stderr")" "W3Y-TEST-WORDING" ;;
+        HTTP_429_MONTHLY)
+            assert_contains "Monthly cap named ($trig)" "$OUTPUT" "monthly governed-event allowance is used up"
+            assert_contains "Monthly cap resets next month ($trig)" "$OUTPUT" "the start of next month"
+            assert_eq "Monthly stamp type ($trig)" "monthly_governed_events" "$(awk '{print $2}' "$TMP_CAP/axonflow/throttle-until")" ;;
+        HTTP_429_PER_MINUTE)
+            assert_contains "Per-minute limit named ($trig)" "$OUTPUT" "per-minute request limit was reached"
+            assert_contains "Per-minute pause is seconds ($trig)" "$OUTPUT" "seconds from now" ;;
+        HTTP_429_PLAIN)
+            assert_eq "Plain 429 stamps rate_limited ($trig)" "rate_limited" "$(awk '{print $2}' "$TMP_CAP/axonflow/throttle-until")" ;;
+    esac
     rm -rf "$TMP_CAP"
 done
 
 echo ""
-echo "--- PreToolUse: quota throttle active → deny without a network call ---"
+echo "--- PreToolUse: Hosted stamps gate nothing; a self-hosted per-minute stamp denies without a request ---"
 if [ "${1:-}" = "--live" ]; then
     echo "  SKIP: mock-only trigger"
     ((PASS++)) || true
 else
     TMP_CAP=$(mktemp -d -t axonflow-capthr.XXXXXX)
     mkdir -p "$TMP_CAP/axonflow"
-    echo "$(( $(date -u +%s) + 600 )) daily_quota" > "$TMP_CAP/axonflow/throttle-until"
-    OUTPUT=$(echo '{"tool_name":"Bash","tool_input":{"command":"echo hi"}}' | XDG_CACHE_HOME="$TMP_CAP" "$PRE_HOOK" 2>/dev/null)
-    assert_eq "Exit code is 0 (structured deny output)" "0" "$?"
-    assert_contains "Decision is deny while the quota throttle holds" "$OUTPUT" '"deny"'
+    # BLOCKED is denied by the mock: its deny arriving proves the request was sent.
+    for st in "$(( $(date -u +%s) + 45 )) per_minute" "$(( $(date -u +%s) + 600 )) daily_quota"; do
+        echo "$st" > "$TMP_CAP/axonflow/throttle-until"
+        OUTPUT=$(hosted_hook "$PRE_HOOK" '{"tool_name":"Bash","tool_input":{"command":"BLOCKED echo hi"},"session_id":"s-thr"}' "$TMP_CAP")
+        assert_contains "Hosted: a ${st#* } stamp gates nothing (the mock's deny arrives)" "$OUTPUT" "Test policy violation"
+    done
+    echo "$(( $(date -u +%s) + 45 )) per_minute" > "$TMP_CAP/axonflow/throttle-until"
+    OUTPUT=$(echo '{"tool_name":"Bash","tool_input":{"command":"ALLOWED echo hi"}}' | XDG_CACHE_HOME="$TMP_CAP" AXONFLOW_CONFIG_DIR="$TMP_CAP/config" "$PRE_HOOK" 2>/dev/null)
+    assert_contains "Self-hosted: a fresh per-minute stamp denies without a request" "$OUTPUT" "per-minute request limit"
     rm -rf "$TMP_CAP"
 fi
 
 echo ""
-echo "--- PreToolUse: auth_failure throttle active → allow (unchanged) ---"
+echo "--- PreToolUse: feature-limit stamp gates nothing ---"
+if [ "${1:-}" = "--live" ]; then
+    echo "  SKIP: mock-only trigger"
+    ((PASS++)) || true
+else
+    TMP_CAP=$(mktemp -d -t axonflow-featthr.XXXXXX)
+    mkdir -p "$TMP_CAP/axonflow"
+    echo "$(( $(date -u +%s) + 604800 )) hitl_approvals_window" > "$TMP_CAP/axonflow/throttle-until"
+    OUTPUT=$(echo '{"tool_name":"Bash","tool_input":{"command":"BLOCKED echo hi"}}' | XDG_CACHE_HOME="$TMP_CAP" AXONFLOW_CONFIG_DIR="$TMP_CAP/config" "$PRE_HOOK" 2>/dev/null)
+    assert_contains "A 7-day HITL stamp does not stop the check (the mock's deny arrives)" "$OUTPUT" "Test policy violation"
+    rm -rf "$TMP_CAP"
+fi
+
+echo ""
+echo "--- PreToolUse: auth_failure cooldown: bounded; self-hosted runs with a warning ---"
 if [ "${1:-}" = "--live" ]; then
     echo "  SKIP: mock-only trigger"
     ((PASS++)) || true
 else
     TMP_CAP=$(mktemp -d -t axonflow-authhr.XXXXXX)
     mkdir -p "$TMP_CAP/axonflow"
-    echo "$(( $(date -u +%s) + 600 )) auth_failure" > "$TMP_CAP/axonflow/throttle-until"
-    OUTPUT=$(echo '{"tool_name":"Bash","tool_input":{"command":"echo hi"}}' | XDG_CACHE_HOME="$TMP_CAP" "$PRE_HOOK" 2>/dev/null)
+    # A fresh cooldown: BLOCKED would be denied by the mock, so an allow with
+    # the warning proves no request was sent.
+    echo "$(( $(date -u +%s) + 200 )) auth_failure" > "$TMP_CAP/axonflow/throttle-until"
+    OUTPUT=$(echo '{"tool_name":"Bash","tool_input":{"command":"BLOCKED echo hi"}}' | XDG_CACHE_HOME="$TMP_CAP" AXONFLOW_CONFIG_DIR="$TMP_CAP/config" "$PRE_HOOK" 2>/dev/null)
     assert_eq "Exit code is 0" "0" "$?"
-    assert_empty "No deny during the 401 pause" "$OUTPUT"
+    assert_not_contains "No deny during the 401 pause" "$OUTPUT" '"deny"'
+    assert_contains "The 401 pause warns" "$OUTPUT" "rejected this plugin's credential"
+    assert_contains "The 401 pause is logged locally" "$(cat "$TMP_CAP/config/degraded-audit.jsonl" 2>/dev/null)" '"kind":"auth_failure"'
+    # A forged stamp ("9999999999 auth_failure") is ignored: the mock's deny arrives.
+    echo "9999999999 auth_failure" > "$TMP_CAP/axonflow/throttle-until"
+    OUTPUT=$(echo '{"tool_name":"Bash","tool_input":{"command":"BLOCKED echo hi"}}' | XDG_CACHE_HOME="$TMP_CAP" AXONFLOW_CONFIG_DIR="$TMP_CAP/config" "$PRE_HOOK" 2>/dev/null)
+    assert_contains "Self-hosted: a forged 2286 auth stamp makes the real check" "$OUTPUT" "Test policy violation"
+    OUTPUT=$(hosted_hook "$PRE_HOOK" '{"tool_name":"Bash","tool_input":{"command":"BLOCKED echo hi"}}' "$TMP_CAP")
+    assert_contains "Hosted: a forged 2286 auth stamp makes the real check" "$OUTPUT" "Test policy violation"
+    echo "$(( $(date -u +%s) + 200 )) auth_failure" > "$TMP_CAP/axonflow/throttle-until"
+    OUTPUT=$(hosted_hook "$PRE_HOOK" '{"tool_name":"Bash","tool_input":{"command":"echo hi"}}' "$TMP_CAP")
+    assert_contains "Hosted: a fresh auth cooldown denies" "$OUTPUT" "authentication cooldown"
     rm -rf "$TMP_CAP"
 fi
 
@@ -653,7 +760,7 @@ assert_eq "Exit code is 0" "0" "$EXIT_CODE"
 # PostToolUse Hook Tests
 # ============================================================
 
-for trig in LIMIT_ENVELOPE_RESULT RESULT_NO_ALLOWED OUTPUT_BLOCKED; do
+for trig in RESULT_NO_ALLOWED OUTPUT_BLOCKED; do
     echo ""
     echo "--- PostToolUse: check_output $trig → governance alert ---"
     if [ "${1:-}" = "--live" ]; then
@@ -671,27 +778,46 @@ for trig in LIMIT_ENVELOPE_RESULT RESULT_NO_ALLOWED OUTPUT_BLOCKED; do
     else
         assert_contains "Says the output could not be checked ($trig)" "$OUTPUT" "could not check this tool output"
     fi
-    if [ "$trig" = "LIMIT_ENVELOPE_RESULT" ]; then
-        assert_contains "Limit prompt still prints" "$(cat "$TMP_CAP/stderr")" "Daily governed-event limit reached on the Free tier (limit 25)"
-        assert_not_contains "Server upsell wording not relayed" "$(cat "$TMP_CAP/stderr")" "W3Y-TEST-WORDING"
-    fi
     rm -rf "$TMP_CAP"
 done
 
 echo ""
-echo "--- PostToolUse: quota throttle active → governance alert ---"
+echo "--- PostToolUse: check_output LIMIT_ENVELOPE_RESULT → silent (degraded, no discard alert) ---"
+if [ "${1:-}" = "--live" ]; then
+    echo "  SKIP: mock-only trigger"
+    ((PASS++)) || true
+else
+    TMP_CAP=$(mktemp -d -t axonflow-postcap.XXXXXX)
+    OUTPUT=$(echo '{"tool_name":"Bash","tool_input":{"command":"cat data"},"tool_response":{"stdout":"LIMIT_ENVELOPE_RESULT output","exitCode":0}}' | \
+        XDG_CACHE_HOME="$TMP_CAP" "$POST_HOOK" 2>/dev/null)
+    assert_contains "Self-hosted: the alert over a limit stays" "$OUTPUT" "GOVERNANCE ALERT"
+    rm -rf "$TMP_CAP"; TMP_CAP=$(mktemp -d -t axonflow-postcap.XXXXXX)
+    OUTPUT=$(hosted_hook "$POST_HOOK" '{"tool_name":"Bash","tool_input":{"command":"cat data"},"tool_response":{"stdout":"LIMIT_ENVELOPE_RESULT output","exitCode":0}}' "$TMP_CAP")
+    assert_eq "Exit code is 0" "0" "$?"
+    assert_empty "Hosted: no 'do not use the output' alert over a limit" "$OUTPUT"
+    assert_contains "Limit prompt still prints" "$(cat "$TMP_CAP/stderr")" "Daily governed-event limit reached (limit 25)"
+    assert_file_exists "throttle-until stamped" "$TMP_CAP/axonflow/throttle-until"
+    rm -rf "$TMP_CAP"
+fi
+
+echo ""
+echo "--- PostToolUse: a per-minute stamp: self-hosted alerts without a request; Hosted checks as usual ---"
 if [ "${1:-}" = "--live" ]; then
     echo "  SKIP: mock-only trigger"
     ((PASS++)) || true
 else
     TMP_CAP=$(mktemp -d -t axonflow-postthr.XXXXXX)
     mkdir -p "$TMP_CAP/axonflow"
-    echo "$(( $(date -u +%s) + 600 )) daily_quota" > "$TMP_CAP/axonflow/throttle-until"
+    echo "$(( $(date -u +%s) + 45 )) per_minute" > "$TMP_CAP/axonflow/throttle-until"
+    # The mock answers this clean output clean, so an alert proves the stamp answered.
     OUTPUT=$(echo '{"tool_name":"Bash","tool_input":{"command":"cat data"},"tool_response":{"stdout":"some output","exitCode":0}}' | XDG_CACHE_HOME="$TMP_CAP" "$POST_HOOK" 2>/dev/null)
+    assert_contains "Self-hosted: the per-minute stamp answers with the alert" "$OUTPUT" "GOVERNANCE ALERT"
+    OUTPUT=$(hosted_hook "$POST_HOOK" '{"tool_name":"Bash","tool_input":{"command":"cat data"},"tool_response":{"stdout":"some output","exitCode":0}}' "$TMP_CAP")
     assert_eq "Exit code is 0" "0" "$?"
-    assert_contains "Governance alert while the quota throttle holds" "$OUTPUT" "could not check this tool output"
+    assert_empty "Hosted: the stamp gates nothing (the mock answers this output clean)" "$OUTPUT"
     rm -rf "$TMP_CAP"
 fi
+rm -rf "$HOSTED_SHIM"
 
 echo ""
 echo "--- PostToolUse: clean output → silent ---"
@@ -928,8 +1054,8 @@ assert_eq "Exit code is 0 with boundary multi-byte char" "0" "$EXIT_CODE"
 echo ""
 echo "--- Static: post-tool-audit uses -sS consistently ---"
 # Match 'curl -s ' but not 'curl -sS' — use regex: 'curl -s ' not followed by S
-BARE_S_COUNT=$(grep -cE 'curl -s [^S]' "$PLUGIN_DIR/scripts/post-tool-audit.sh" || true)
-SS_COUNT=$(grep -c 'curl -sS' "$PLUGIN_DIR/scripts/post-tool-audit.sh" || true)
+BARE_S_COUNT=$(grep -cE 'curl (-q )?-s [^S]' "$PLUGIN_DIR/scripts/post-tool-audit.sh" || true)
+SS_COUNT=$(grep -cE 'curl (-q )?-sS' "$PLUGIN_DIR/scripts/post-tool-audit.sh" || true)
 assert_eq "No bare 'curl -s ' in post-tool-audit" "0" "$BARE_S_COUNT"
 if [ "$SS_COUNT" -gt 0 ]; then
     echo "  PASS: post-tool-audit has $SS_COUNT 'curl -sS' calls"

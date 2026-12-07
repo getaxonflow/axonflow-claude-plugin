@@ -57,7 +57,7 @@ SCRIPT_DIR="${SCRIPT_DIR:-$(cd "$(dirname "$0")" && pwd)}"
 # POST consumes the token (GET would just render the HTML confirmation
 # page). /api/v1/recover/verify is unauthenticated by design — the
 # token IS the auth.
-HTTP_RESP=$(curl -sS --max-time 10 -X POST "${ENDPOINT}/api/v1/recover/verify" \
+HTTP_RESP=$(curl -q -sS --max-time 10 -X POST "${ENDPOINT}/api/v1/recover/verify" \
   -H "Content-Type: application/json" \
   -H "Accept: application/json" \
   -H "X-Axonflow-Client: ${AXONFLOW_CLIENT_HEADER}" \

@@ -4,8 +4,13 @@ set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
 hook_shell=${AXONFLOW_TEST_BASH:-bash}
 tmp=$(mktemp -d -t axonflow-hosted-url.XXXXXX)
-trap 'rm -rf "$tmp"' EXIT
-mkdir -p "$tmp/bin" "$tmp/config" "$tmp/cache"
+# The hooks keep only PATH entries under the plugin's tests/.run/
+# (scripts/lib/hook-env.sh): the curl stub lives there, linked as $tmp/bin.
+mkdir -p "$root/tests/.run"
+stub=$(mktemp -d "$root/tests/.run/hosted.XXXXXX")
+trap 'rm -rf "$tmp" "$stub"' EXIT
+mkdir -p "$tmp/config" "$tmp/cache"
+ln -s "$stub" "$tmp/bin"
 printf '#!/bin/sh\nexit 7\n' > "$tmp/bin/curl"
 chmod +x "$tmp/bin/curl"
 # Offline by construction. Every probe below names a real Hosted host

@@ -154,12 +154,14 @@ _axonflow_iso8601_to_epoch() {
 _axonflow_limit_fact() {
   local limit_type="$1" limit="$2" resets_at="$3" fact
   case "$limit_type" in
-    daily_quota)            fact="Daily governed-event limit reached on the Free tier" ;;
+    daily_quota)            fact="Daily governed-event limit reached" ;;
+    monthly_governed_events) fact="Monthly governed-event allowance reached" ;;
     per_minute)             fact="Per-minute request limit reached" ;;
-    active_policies)        fact="Active custom policy limit reached on the Free tier" ;;
+    rate_limited)           fact="AxonFlow request rate limit reached" ;;
+    active_policies)        fact="Active custom policy limit reached" ;;
     hitl_approvals_window)  fact="HITL approval limit reached for the last 7 days" ;;
-    feature_pro_only)       fact="This feature is not included in the Free tier" ;;
-    decision_list_size)     fact="Recent-decision list limit reached on the Free tier" ;;
+    feature_pro_only)       fact="This feature is not included in this AxonFlow plan" ;;
+    decision_list_size)     fact="Recent-decision list limit reached" ;;
     *)                      fact="AxonFlow usage limit reached ($(printf '%s' "$limit_type" | tr -cd 'a-z_' | cut -c1-40))" ;;
   esac
   if [[ "$limit" =~ ^[0-9]{1,9}$ ]]; then
@@ -228,6 +230,13 @@ axonflow_handle_envelope_response() {
     resets_at=$(echo "$envelope" | jq -r '.resets_at // empty' 2>/dev/null)
   fi
 
+  # Any HTTP 429 is a limit, even without the envelope. The Hosted MCP route's
+  # monthly cap answers 429 with JSON-RPC -32043 and the limit only in the
+  # X-Axonflow-Tier-Limit header; a plain 429 is a rate limit.
+  if [ -z "$limit_type" ] && [ "$http_code" = "429" ]; then
+    limit_type=$(tr '[:upper:]' '[:lower:]' <"$headers_file" 2>/dev/null | awk '$1=="x-axonflow-tier-limit:" {gsub(/\r/,""); print $2; exit}' | tr -cd 'a-z_' | cut -c1-40)
+    [ -n "$limit_type" ] || limit_type="rate_limited"
+  fi
   if [ -z "$limit_type" ]; then
     return 1
   fi
@@ -244,10 +253,16 @@ axonflow_handle_envelope_response() {
   fi
   if [ -z "$deadline_epoch" ] && [ -f "$headers_file" ]; then
     local retry_after
-    retry_after=$(awk 'BEGIN{IGNORECASE=1} /^retry-after:/ {gsub(/\r/,""); print $2; exit}' "$headers_file" 2>/dev/null)
+    # Header names are case-insensitive; IGNORECASE is gawk-only (macOS awk
+    # ignores it), so lowercase the headers first.
+    retry_after=$(tr '[:upper:]' '[:lower:]' <"$headers_file" 2>/dev/null | awk '/^retry-after:/ {gsub(/\r/,""); print $2; exit}')
     if [ -n "$retry_after" ] && [[ "$retry_after" =~ ^[0-9]+$ ]]; then
       deadline_epoch=$(($(date -u +%s) + retry_after))
     fi
+  fi
+  if [ -z "$deadline_epoch" ] && [ "$limit_type" = "monthly_governed_events" ]; then
+    # No deadline on the wire: back off five minutes, then re-probe.
+    deadline_epoch=$(($(date -u +%s) + 300))
   fi
   if [ -z "$deadline_epoch" ]; then
     # No clock-driven deadline — short cooldown to avoid a tight retry loop.
@@ -333,12 +348,6 @@ axonflow_throttle_limit_type() {
   awk 'NR==1 {print $2}' "$_AXONFLOW_THROTTLE_FILE" 2>/dev/null
 }
 
-# Over a hosted Free-tier limit a governed tool call is DENIED with the limit
-# named and the upgrade prompt shown, not run ungoverned (ruled 2026-09-14;
-# reversible by making the callers exit 0 again).
-AXONFLOW_LIMIT_DENY_REASON="AxonFlow governance blocked: this AxonFlow tenant has reached its Free-tier limit, so tool calls are blocked until the limit resets. Hosted Starter raises the limits: https://getaxonflow.com/pricing/"
-AXONFLOW_LIMIT_POST_ALERT="GOVERNANCE ALERT: AxonFlow could not check this tool output (this AxonFlow tenant has reached its Free-tier limit). Do not use or reference the output in your response until it can be checked. Hosted Starter raises the limits: https://getaxonflow.com/pricing/"
-
 # axonflow_handle_envelope_text gives an envelope that arrived as a tool
 # RESULT's text (HTTP 200) the same handling as a 429/403 body: the throttle
 # stamp and the once-a-day upgrade prompt. Returns 0 when the text is an
@@ -347,7 +356,7 @@ axonflow_handle_envelope_text() {
   local text="$1" tmp rc
   [ -n "$text" ] || return 1
   echo "$text" | jq -e 'type == "object" and has("limit_type")' >/dev/null 2>&1 || return 1
-  tmp=$(mktemp) || return 1
+  tmp=$(axonflow_mktemp 2>/dev/null || mktemp) || return 1
   printf '%s' "$text" >"$tmp"
   axonflow_handle_envelope_response "429" "$tmp" "/dev/null"
   rc=$?

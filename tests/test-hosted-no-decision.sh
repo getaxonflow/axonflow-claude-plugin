@@ -4,8 +4,13 @@ set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
 hook_shell=${AXONFLOW_TEST_BASH:-bash}
 tmp=$(mktemp -d -t axonflow-hosted-decision.XXXXXX)
-trap 'rm -rf "$tmp"' EXIT
-mkdir -p "$tmp/bin" "$tmp/config" "$tmp/cache"
+# The hooks keep only PATH entries under the plugin's tests/.run/
+# (scripts/lib/hook-env.sh): the curl stub lives there, linked as $tmp/bin.
+mkdir -p "$root/tests/.run"
+stub=$(mktemp -d "$root/tests/.run/hosted.XXXXXX")
+trap 'rm -rf "$tmp" "$stub"' EXIT
+mkdir -p "$tmp/config" "$tmp/cache"
+ln -s "$stub" "$tmp/bin"
 printf '%s\n' '{"tenant_id":"cs_12345678-1234-1234-1234-123456789abc","secret":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","expires_at":"2099-01-01T00:00:00Z","endpoint":"https://try.getaxonflow.com","link_method":"portal-device"}' > "$tmp/config/hosted-claude-code.json"
 chmod 700 "$tmp/config"
 chmod 600 "$tmp/config/hosted-claude-code.json"
@@ -48,11 +53,15 @@ probe() {
   [ "$decision" = "$expected" ] || { cat "$tmp/stdout" "$tmp/stderr" >&2; exit 1; }
 }
 
-for scenario in bare401 bare402 server500 empty200 malformed200 parse200 internal200; do
+for scenario in bare401 server500 empty200 malformed200 parse200 internal200; do
   probe "$scenario" 'https://try.getaxonflow.com' deny
 done
 probe allow200 'https://try.getaxonflow.com' ''
+# A Hosted 402 (no active plan) runs degraded with the checkout warning
+# (ruled 2026-12-07). A self-hosted 402 is unchanged.
+probe bare402 'https://try.getaxonflow.com' ''
+grep -q 'no active plan' "$tmp/stdout" || { cat "$tmp/stdout" >&2; exit 1; }
 for scenario in server500 empty200 parse200 internal200; do
   probe "$scenario" 'https://try.getaxonflow.com.evil.test' ''
 done
-printf '%s\n' 'PASS Hosted no-decision/refusal matrix; self-hosted fallback retained'
+printf '%s\n' 'PASS Hosted no-decision/refusal matrix; Hosted 402 degrades; self-hosted fallback retained'

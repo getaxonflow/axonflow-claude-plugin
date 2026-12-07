@@ -1,5 +1,8 @@
 #!/usr/bin/env bash
-# free-tier-cap-deny: runtime E2E for the Claude Code plugin hooks.
+# free-tier-cap-deny: runtime E2E for the Claude Code plugin hooks. Since the
+# 2026-12-06 operator ruling the hooks DEGRADE over a limit instead of denying:
+# the call runs with one warning, is logged locally, and the back-off keeps the
+# next calls off the network. The directory keeps its name for CI references.
 #
 # Fires the plugin's REAL hook scripts (scripts/pre-tool-check.sh and
 # scripts/post-tool-audit.sh) with Claude Code's hook JSON on stdin against a REAL
@@ -20,10 +23,11 @@ ENDPOINT="${AXONFLOW_ENDPOINT:-http://localhost:8080}"
 MAX_CALLS="${AXONFLOW_E2E_CAP_MAX_CALLS:-60}"
 EVIDENCE="${AXONFLOW_E2E_EVIDENCE_DIR:-$(mktemp -d -t free-tier-cap-deny.XXXXXX)}"
 
-# The texts the hooks use over the limit (scripts/upgrade-prompt.sh), and the
-# upgrade prompt's own line, which the block reason never contains.
-LIMIT_REASON="reached its Free-tier limit"
+# The texts the hooks use over the limit (scripts/lib/degraded-mode.sh), and the
+# upgrade prompt's own line on stderr.
+LIMIT_WARNING="AxonFlow governance is OFF until"
 POST_ALERT="could not check this tool output"
+DEGRADED_LOG="$EVIDENCE/sandbox/home/.config/axonflow/degraded-audit.jsonl"
 PROMPT_LINE="[AxonFlow] Upgrade to Hosted Starter: "
 
 PASS=0
@@ -31,7 +35,7 @@ FAIL=0
 pass() { echo "PASS: $*"; PASS=$((PASS + 1)); }
 fail() { echo "FAIL: $*"; FAIL=$((FAIL + 1)); }
 
-echo "=== Free-tier cap deny (Claude Code hooks) ==="
+echo "=== Over a limit: degrade, not deny (Claude Code hooks) ==="
 echo "Endpoint: $ENDPOINT"
 echo "Evidence: $EVIDENCE"
 mkdir -p "$EVIDENCE" || exit 1
@@ -98,9 +102,14 @@ is_block() { [ "$(cat "$EVIDENCE/$1.rc")" = 0 ] && jq -e '.hookSpecificOutput.pe
 block_reason() { jq -r '.hookSpecificOutput.permissionDecisionReason // empty' "$EVIDENCE/$1.stdout" 2>/dev/null; }
 is_allow() { [ "$(cat "$EVIDENCE/$1.rc")" = 0 ] && ! is_block "$1"; }
 post_alert() { jq -r '.hookSpecificOutput.additionalContext // empty' "$EVIDENCE/$1.stdout" 2>/dev/null; }
+warning() { jq -r '.systemMessage // empty' "$EVIDENCE/$1.stdout" 2>/dev/null; }
+is_degraded() { is_allow "$1" && grep -qF "$LIMIT_WARNING" <<<"$(warning "$1")"; }
+log_lines() { if [ -f "$DEGRADED_LOG" ]; then wc -l < "$DEGRADED_LOG" | tr -d ' '; else echo 0; fi; }
 
 # trip <cache dir> <tag prefix>: fires the pre hook with a harmless command
-# until it blocks. Sets ALLOWED and BLOCK_TAG.
+# until it answers degraded (allowed, with the limit warning). A deny fails the
+# leg: over a limit nothing is denied. Sets ALLOWED and BLOCK_TAG (the first
+# degraded call).
 trip() {
   local cache="$1" prefix="$2" i tag
   ALLOWED=0
@@ -108,12 +117,12 @@ trip() {
   for i in $(seq 1 "$MAX_CALLS"); do
     tag=$(printf '%s-%02d' "$prefix" "$i")
     fire "$PRE_HOOK" "$tag" "$cache" "$(pre_json "echo free-tier-cap-deny $i")"
-    if is_block "$tag"; then
+    if is_degraded "$tag"; then
       BLOCK_TAG="$tag"
       return 0
     fi
     if ! is_allow "$tag"; then
-      echo "  $tag: exit $(cat "$EVIDENCE/$tag.rc"), neither an allow nor a block"
+      echo "  $tag: exit $(cat "$EVIDENCE/$tag.rc"), not allowed: $(block_reason "$tag" | head -1)"
       return 1
     fi
     ALLOWED=$((ALLOWED + 1))
@@ -122,35 +131,42 @@ trip() {
   return 1
 }
 
-# post_over_limit <cache dir> <tag>: 0 when the post hook raised the alert.
-post_over_limit() {
+# post_quiet <cache dir> <tag>: 0 when the post hook passed the output with no
+# "do not use the output" alert.
+post_quiet() {
   fire "$POST_HOOK" "$2" "$1" "$(post_json "total 0")"
+  [ "$(cat "$EVIDENCE/$2.rc")" = 0 ] || return 1
   case "$(post_alert "$2")" in
-    *"$POST_ALERT"*) return 0 ;;
+    *"$POST_ALERT"*) return 1 ;;
   esac
-  return 1
+  return 0
 }
 
 echo ""
 echo "--- 1. the pre hook, under the limit and then over it ---"
 CACHE1="$SANDBOX/cache-1"
 if ! trip "$CACHE1" pre; then
-  fail "no block within $MAX_CALLS pre-hook calls ($ALLOWED allowed)"
+  fail "no degraded answer within $MAX_CALLS pre-hook calls ($ALLOWED allowed)"
 else
   if [ "$ALLOWED" -ge 1 ]; then
-    pass "$ALLOWED pre-hook call(s) allowed under the limit before the first block"
+    pass "$ALLOWED pre-hook call(s) governed under the limit before the first degraded one"
   else
-    fail "the first pre-hook call was already blocked: $(block_reason "$BLOCK_TAG" | head -1)"
+    fail "the first pre-hook call was already degraded: $(warning "$BLOCK_TAG" | head -1)"
   fi
-  REASON=$(block_reason "$BLOCK_TAG")
-  case "$REASON" in
-    *"$LIMIT_REASON"*) pass "$BLOCK_TAG blocked, naming the limit: $(printf '%s\n' "$REASON" | grep -F "$LIMIT_REASON" | head -1)" ;;
-    *) fail "$BLOCK_TAG blocked, but the reason does not name the Free-tier limit: $REASON" ;;
+  WARN=$(warning "$BLOCK_TAG")
+  pass "$BLOCK_TAG ran degraded with the warning: $WARN"
+  case "$WARN" in
+    *Free-tier*) fail "the warning carries tier wording: $WARN" ;;
   esac
   if grep -qF "$PROMPT_LINE" "$EVIDENCE/$BLOCK_TAG.stderr"; then
-    pass "the upgrade prompt printed with the block: $(grep -B1 -F "$PROMPT_LINE" "$EVIDENCE/$BLOCK_TAG.stderr" | head -1)"
+    pass "the upgrade prompt printed: $(grep -B1 -F "$PROMPT_LINE" "$EVIDENCE/$BLOCK_TAG.stderr" | head -1)"
   else
-    fail "no upgrade prompt ($PROMPT_LINE...) on the blocking call's stderr"
+    echo "  NOTE: no upgrade prompt ($PROMPT_LINE...) on stderr; it prints at most once a day"
+  fi
+  if [ "$(log_lines)" -ge 1 ] && tail -1 "$DEGRADED_LOG" | jq -e '.kind == "limit"' >/dev/null 2>&1; then
+    pass "the degraded call is logged locally: $(tail -1 "$DEGRADED_LOG" | jq -c '{kind, detail, tool_name}')"
+  else
+    fail "no limit line in $DEGRADED_LOG"
   fi
   THROTTLE="$CACHE1/axonflow/throttle-until"
   if [ -f "$THROTTLE" ]; then
@@ -177,36 +193,30 @@ if [ -n "$BLOCK_TAG" ]; then
 
   echo ""
   echo "--- 3. the post hook's own check over the limit ---"
-  if post_over_limit "$SANDBOX/cache-2" post-net; then
-    pass "the post hook alerted over the limit: $(post_alert post-net)"
+  if post_quiet "$SANDBOX/cache-2" post-net; then
+    pass "the post hook passed the output with no discard alert"
   else
-    # The per-minute window can roll over between the block and this call;
-    # reach the limit once more and check again straight away.
-    echo "  post-net passed the output (exit $(cat "$EVIDENCE/post-net.rc")); reaching the limit again"
-    if trip "$SANDBOX/cache-3" pre-again && post_over_limit "$SANDBOX/cache-4" post-net-again; then
-      pass "the post hook alerted over the limit: $(post_alert post-net-again)"
-    else
-      fail "the post hook did not alert over the limit (see post-net*.stdout)"
-    fi
+    fail "the post hook alerted or failed over the limit: $(cat "$EVIDENCE/post-net.stdout")"
   fi
 
   echo ""
   echo "--- 4. while the back-off holds ---"
+  BEFORE=$(log_lines)
   fire "$PRE_HOOK" pre-held "$CACHE1" "$(pre_json "echo free-tier-cap-deny held")"
-  if is_block pre-held && block_reason pre-held | grep -qF "$LIMIT_REASON"; then
-    pass "the pre hook blocks while the back-off holds"
+  if is_allow pre-held && [ "$(log_lines)" -gt "$BEFORE" ]; then
+    pass "the pre hook runs degraded and logs while the back-off holds (warning shown once per session)"
   else
-    fail "the pre hook did not block while the back-off holds (exit $(cat "$EVIDENCE/pre-held.rc"))"
+    fail "the pre hook did not run degraded while the back-off holds (exit $(cat "$EVIDENCE/pre-held.rc")): $(cat "$EVIDENCE/pre-held.stdout")"
   fi
-  fire "$POST_HOOK" post-held "$CACHE1" "$(post_json "total 0")"
-  case "$(post_alert post-held)" in
-    *"$POST_ALERT"*"Free-tier limit"*) pass "the post hook alerts while the back-off holds: $(post_alert post-held)" ;;
-    *) fail "the post hook did not alert while the back-off holds: $(cat "$EVIDENCE/post-held.stdout")" ;;
-  esac
+  if post_quiet "$CACHE1" post-held && [ ! -s "$EVIDENCE/post-held.stdout" ]; then
+    pass "the post hook is silent while the back-off holds"
+  else
+    fail "the post hook answered while the back-off holds: $(cat "$EVIDENCE/post-held.stdout")"
+  fi
 fi
 
 echo ""
-echo "=== Free-tier cap deny (Claude Code hooks): $PASS passed, $FAIL failed ==="
+echo "=== Over a limit: degrade, not deny (Claude Code hooks): $PASS passed, $FAIL failed ==="
 echo "Evidence: $EVIDENCE"
 if [ "$FAIL" -gt 0 ]; then
   exit 1

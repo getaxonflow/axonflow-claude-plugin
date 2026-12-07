@@ -4,7 +4,11 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 WORK=$(mktemp -d)
-trap 'rm -rf "$WORK"' EXIT
+# The curl shim lives under the plugin's tests/.run/, the only PATH entries
+# the hooks keep (scripts/lib/hook-env.sh); $WORK/bin links to it.
+mkdir -p "$ROOT/tests/.run"
+STUB=$(mktemp -d "$ROOT/tests/.run/observer.XXXXXX")
+trap 'rm -rf "$WORK" "$STUB"' EXIT
 cat > "$WORK/curl-fixture" <<'EOF'
 #!/usr/bin/env bash
 body=""
@@ -45,7 +49,7 @@ done
 # Exercise the real hook's benign fail-open branch with a protected linked
 # credential and a refused local proxy. The release observer must see the
 # transport error and no Agent decision.
-mkdir -p "$WORK/home" "$WORK/config" "$WORK/bin"
+mkdir -p "$WORK/home" "$WORK/config"; ln -s "$STUB" "$WORK/bin"
 cp "$ROOT/runtime-e2e/hosted-link/observe-curl.sh" "$WORK/bin/curl"
 chmod 0700 "$WORK/bin/curl"
 cat > "$WORK/config/hosted-claude-code.json" <<'EOF'
