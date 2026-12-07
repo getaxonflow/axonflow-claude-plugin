@@ -862,7 +862,8 @@ _axonflow_redact() {
 # Appends one JSON line to ~/.config/axonflow/degraded-audit.jsonl (0600,
 # directory 0700; AXONFLOW_CONFIG_DIR is honored), so calls that ran without
 # governance can be reconciled later. <kind> is unlinked (also a rejected
-# credential's cooldown, detail auth_failure), limit, seatbelt,
+# credential's cooldown, detail auth_failure), missing_dependency (self-hosted
+# without curl), limit, seatbelt,
 # host_management or read_only (the shared vocabulary of every AxonFlow
 # plugin; read_only is a read-only tool a fail-closed deny let run);
 # <statement> is what the hook sends to check_policy: only its SHA-256 and its
@@ -2052,6 +2053,19 @@ axonflow_auth_message() {
 }
 axonflow_auth_reminder() {
   printf '%s' "AxonFlow governance is still OFF (the AxonFlow agent rejected the credential, HTTP 401)."
+}
+
+# axonflow_nodeps_message <jq|curl>: a self-hosted hook without jq or curl
+# cannot send a call to the AxonFlow agent. The call runs, with this warning,
+# never silently. Without jq the local log cannot be written (jq builds its
+# lines), so the log is named only when jq is there.
+axonflow_nodeps_message() {
+  local logged=""
+  command -v jq >/dev/null 2>&1 && logged=", and they are logged locally to ${AXONFLOW_DEGRADED_LOG}"
+  printf '%s' "AxonFlow governance is OFF for this session: $1 is not installed, so the plugin cannot send tool calls to the AxonFlow agent for policy checks. Tool calls are allowed, except a local catastrophic-command check${logged}. Install jq and curl to turn governance on."
+}
+axonflow_nodeps_reminder() {
+  printf '%s' "AxonFlow governance is still OFF ($1 is not installed)."
 }
 
 # axonflow_request_limit <limit_type>: 0 for a limit on request volume, the
