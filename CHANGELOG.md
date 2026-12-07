@@ -2,6 +2,15 @@
 
 ## [Unreleased]
 
+## [1.16.1] - 2026-12-07
+
+A patch for a fail-open in 1.16.0: one very long word could keep the PreToolUse hook busy past its 15-second timeout, after which Claude Code runs the call unchecked.
+
+### Fixed
+
+- **A command too long to check is asked at once.** A command over 64 KB (here-document bodies that are data not counted) or a word over 16 KB is asked before any per-word check runs, and so is a Write or Edit to a path over 16 KB. Without `jq`, a Bash call whose hook input is over 68 KB is denied as too long to read. Before, a single 240 KB word took 40 to 77 seconds to check under macOS's bash 3.2, so the hook timed out and the call ran.
+- **The config check splits a word on `=` in linear time.** bash 3.2's pattern removal was quadratic on a long word.
+
 ## [1.16.0] - 2026-12-07
 
 The plugin no longer bricks a Claude Code session. When it cannot govern a tool call for a reason you can fix (unlinked, over a Hosted limit, no active plan), the call runs with a clear warning instead of being denied. A local seatbelt keeps blocking catastrophic commands in every mode, writes to AxonFlow's own config are asked, and a session can always turn the plugin off from inside. After linking a Hosted install, the MCP connection needs no manual step.
