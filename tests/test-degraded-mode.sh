@@ -1134,6 +1134,8 @@ r=$(bash -c '. "$1"; _axonflow_size_over "$2"' _ "$LIB" "echo $(rep 'a/' 10000)"
 [ "$r" = "a word too long to check (over 16384 characters)" ] && pass "the config check names the word cap" || fail "size_over: $r"
 r=$(bash -c '. "$1"; _axonflow_size_over "$2"' _ "$LIB" "echo $(rep 'abcdefg ' 9000)")
 [ "$r" = "a command too long to check (over 65536 characters)" ] && pass "the config check names the command cap" || fail "size_over cmd: $r"
+t0=$(now); r=$(bash -c '. "$1"; axonflow_touches_protected_config Bash "$2"' _ "$LIB" "$(jq -cn --arg c "echo $(rep 'a/' 10000)=x" '{command: $c}')"); t1=$(now)
+[ "$r" = "a word too long to check (over 16384 characters)" ] && [ "$(echo "$t1 - $t0 < 4" | bc)" = 1 ] && pass "the config check itself asks for a 20 KB word" || fail "config check word cap: $r"
 r=$(bash -c '. "$1"; axonflow_touches_protected_config Write "$2"' _ "$LIB" "$(jq -cn --arg f "/tmp/$W240" '{file_path: $f}')")
 [ "$r" = "a path too long to check (over 16384 characters)" ] && pass "a Write to a 240 KB path is asked" || fail "long Write path: $r"
 r=$(bash -c '. "$1"; axonflow_catastrophic_reason Bash "$2"' _ "$LIB" "$(jq -cn --arg c "echo $W240" '{command: $c}')")
