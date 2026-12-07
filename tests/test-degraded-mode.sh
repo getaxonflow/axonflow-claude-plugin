@@ -353,6 +353,37 @@ o=$(nojq_pre 'sudo rm -rf "$HOME"' AXONFLOW_ENDPOINT=http://127.0.0.1:1 AXONFLOW
 mkdir -p "$T/h/.config/axonflow"; : > "$T/h/.config/axonflow/seatbelt-off"
 o=$(nojq_pre 'sudo rm -rf "$HOME"' AXONFLOW_ENDPOINT=http://127.0.0.1:1)
 case "$o" in *deny*) fail "no-jq: the seatbelt-off file ignored: $o" ;; *) pass "self-hosted without jq: the seatbelt-off file is honored" ;; esac
+rm -f -- "$T/h/.config/axonflow/seatbelt-off"
+
+# Without jq the command is decoded as JSON: an escaped or raw line break,
+# carriage return or tab cannot hide a second command from the seatbelt.
+# Each case is hook JSON as text (DATA piped to the hook, never run).
+nojq_raw() { printf '%s' "$1" | env -i HOME="$T/h" PATH="$S/nojq" AXONFLOW_ENDPOINT=http://127.0.0.1:1 /bin/bash "$PRE" 2>/dev/null; }
+J1='{"tool_name":"Bash","tool_input":{"command":"'; J2='"},"session_id":"s-nl"}'
+fresh
+for body in 'echo hi\nrm -rf ~' 'echo hi\rrm -rf ~' 'echo hi\r\nrm -rf ~' 'echo hi\u000arm -rf ~' 'echo hi\u000Drm -rf ~' \
+            'rm\t-rf\t~' 'rm\u0009-rf\u0009~' 'rm -rf ~' 'echo hi\nsudo rm -rf /' 'echo \"x\"\nrm -rf /Users'; do
+  o=$(nojq_raw "$J1$body$J2")
+  [ "$(nojq_decision "$o")" = deny ] && pass "no jq, escaped: denied: $body" || fail "no jq, escaped, not denied: $body -> $o"
+done
+for body in "echo hi"$'\n'"rm -rf ~" "echo hi"$'\r'"rm -rf ~" "echo hi"$'\r\n'"rm -rf ~" "rm"$'\t'"-rf"$'\t'"~"; do
+  o=$(nojq_raw "$J1$body$J2")
+  [ "$(nojq_decision "$o")" = deny ] && pass "no jq, raw control character: denied: $(printf '%s' "$body" | od -c | head -1 | cut -c9-60)" || fail "no jq, raw, not denied: $(printf '%s' "$body" | od -c | head -1) -> $o"
+done
+for j in "$(printf '{\n  "tool_name": "Bash",\n  "tool_input": {\n    "command": "ls -la"\n  },\n  "session_id": "s-nl"\n}')" \
+         "$J1"'echo a\necho b'"$J2" "$J1"'echo \"rm -rf ~\"'"$J2" "$J1"'git commit -m \"fix\\nrm -rf ~ is bad\"'"$J2"; do
+  o=$(nojq_raw "$j")
+  case "$o" in *deny*) fail "no jq, false positive: $(printf '%s' "$j" | tr '\n' '~' | cut -c1-80) -> $o" ;; *) pass "no jq, control runs: $(printf '%s' "$j" | tr '\n' '~' | cut -c1-80)" ;; esac
+done
+o=$(nojq_raw "$(printf '{\n  "tool_name": "Bash",\n  "tool_input": {\n    "command": "echo hi\\nrm -rf ~"\n  }\n}')")
+[ "$(nojq_decision "$o")" = deny ] && pass "no jq, pretty-printed JSON: an escaped line break before rm -rf ~ is denied" || fail "no jq, pretty-printed newline not denied: $o"
+for s in '{"command":"x' '{"command":5}' '{"command":"a\qb"}' '{"command":"a\u00zzb"}' '{"command":"a\u0000b"}'; do
+  r=$(printf '%s' "$s" | bash -c '. "$1"; _axonflow_json_command' _ "$LIB")
+  [ "$r" = BAD ] && pass "unreadable JSON command: $s" || fail "decoder read: $s -> $r"
+done
+r=$(printf '%s' '{"command":"a\"b\\c\/d\u0041\u00e9"}' | bash -c '. "$1"; _axonflow_json_command' _ "$LIB")
+[ "$r" = "OK
+a\"b\\c/dA?" ] && pass "the decoder reads quotes, backslashes, slashes and \\u escapes" || fail "decoder: $r"
 
 echo "--- a repository's settings env cannot redirect governance ---"
 envcase() { # <file under repo/.claude> <json> -> output of the pre hook for a call in repo/sub

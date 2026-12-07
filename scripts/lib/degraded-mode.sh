@@ -856,12 +856,67 @@ axonflow_catastrophic_reason_nojq() {
       *) return 1 ;;
     esac
   fi
-  tool=$(printf '%s' "$input" | sed -n -E 's/.*"tool_name"[[:space:]]*:[[:space:]]*"([^"]*)".*/\1/p' | head -1)
+  # The tool name from a copy with line breaks flattened (pretty-printed hook
+  # JSON breaks lines between keys); the command from the input as sent.
+  tool=$(printf '%s' "$input" | tr '\n\r\t' '   ' | sed -n -E 's/.*"tool_name"[[:space:]]*:[[:space:]]*"([^"]*)".*/\1/p' | head -1)
   [ "$tool" = "Bash" ] || return 1
-  cmd=$(printf '%s' "$input" | sed -n -E 's/.*"command"[[:space:]]*:[[:space:]]*"(([^"\\]|\\.)*)".*/\1/p' | head -1)
+  cmd=$(printf '%s' "$input" | _axonflow_json_command)
+  case "$cmd" in
+    NONE) return 1 ;;
+    OK$'\n'*) cmd="${cmd:3}" ;;
+    *) printf '%s' "a command that cannot be read without jq"; return 0 ;;
+  esac
   [ -n "$cmd" ] || return 1
-  cmd=$(printf '%s' "$cmd" | sed -e 's/\\"/"/g' -e 's/\\\\/\\/g')
   _axonflow_catastrophic_reason_depth 0 "$cmd"
+}
+
+# _axonflow_json_command: stdin is hook JSON; prints "OK", a newline and the
+# value of its first "command" key, decoded the way jq would (\n \t \" \\ \/
+# \b \f and \uXXXX; \r is read as a line break, so a carriage return cannot
+# hide a second command). It prints "NONE" when there is no such key, and
+# "BAD" when the value cannot be read for sure: not a string, never closed,
+# a raw control character inside it (invalid JSON, which a line-based reader
+# splits), an unknown escape or \u0000. Linear: one split, one pass.
+_axonflow_json_command() {
+  LC_ALL=C awk 'BEGIN { RS = "\001" }
+  { s = s (NR > 1 ? "\001" : "") $0 }
+  END {
+    k = index(s, "\"command\"")
+    if (!k) { print "NONE"; exit }
+    n = split(s, c, ""); i = k + 9
+    while (i <= n && (c[i] == " " || c[i] == "\t" || c[i] == "\n" || c[i] == "\r")) i++
+    if (c[i] != ":") { print "BAD"; exit }
+    i++
+    while (i <= n && (c[i] == " " || c[i] == "\t" || c[i] == "\n" || c[i] == "\r")) i++
+    if (c[i] != "\"") { print "BAD"; exit }
+    i++; p = 0; closed = 0
+    while (i <= n) {
+      ch = c[i]
+      if (ch == "\"") { closed = 1; break }
+      if (ch < " " || ch == "\177") { print "BAD"; exit }
+      if (ch != "\\") { o[++p] = ch; i++; continue }
+      e = c[i + 1]
+      if (e == "n" || e == "r") ch = "\n"
+      else if (e == "t") ch = "\t"
+      else if (e == "\"" || e == "\\" || e == "/") ch = e
+      else if (e == "b" || e == "f") ch = " "
+      else if (e == "u") {
+        v = 0
+        for (j = 2; j <= 5; j++) {
+          h = index("0123456789abcdef", tolower(c[i + j]))
+          if (!h) { print "BAD"; exit }
+          v = v * 16 + h - 1
+        }
+        if (v == 0) { print "BAD"; exit }
+        ch = (v == 13) ? "\n" : (v < 128 ? sprintf("%c", v) : "?")
+        i += 4
+      } else { print "BAD"; exit }
+      o[++p] = ch; i += 2
+    }
+    if (!closed) { print "BAD"; exit }
+    print "OK"
+    for (j = 1; j <= p; j++) printf "%s", o[j]
+  }'
 }
 
 # --- local audit log -------------------------------------------------------
