@@ -402,7 +402,9 @@ for p in 'rm -rf ~' 'sudo rm -rf /' 'rm -rf /Users'; do
            '{"tool_name":"Bash","tool_input":{"comm\u0061nd":"'"$p"'"}}' \
            '{"tool_name":"Bash","tool_input":{"\u0063ommand":"'"$p"'"}}' \
            '{"tool_name":"B\u0061sh","tool_input":{"command":"'"$p"'"}}' \
-           '{"tool_name":"Bash","tool_input":{"tool_name":"Read","command":"'"$p"'"}}'; do
+           '{"tool_name":"Bash","tool_input":{"tool_name":"Read","command":"'"$p"'"}}' \
+           '{"tool_name":"Read","tool_n\u0061me":"Bash","tool_input":{"command":"'"$p"'"}}' \
+           '{"tool_name":"Bash","tool_input":{"command":"ls","comm\u0061nd":"'"$p"'"}}'; do
     o=$(nojq_raw "$j")
     [ "$(nojq_decision "$o")" = deny ] && pass "no jq, denied: $j" || fail "no jq, not denied: $j -> $o"
   done
@@ -467,6 +469,13 @@ o=$(nocurl_pre 'touch ~/.config/axonflow/seatbelt-off' s-nc2)
 [ "$(decision "$o")" = ask ] && pass "no curl: a write to AxonFlow's config is still asked" || fail "no curl: config write not asked: $o"
 o=$(nocurl_pre 'ls -la' s-nc3 AXONFLOW_ENDPOINT=)
 [ "$(decision "$o")" = deny ] && pass "Hosted without curl still denies" || fail "Hosted no curl: $o"
+
+# With jq: hook input jq cannot parse is denied, never allowed.
+for j in "$(printf '{"tool_name":"Bash","tool_input":{"command":"echo hi\nrm -rf ~"}}')" '{"tool_name":"Bash","tool_input":{"command":"ls"}' '[1,2]' 'not json'; do
+  fresh; o=$(run_hook "$PRE" "$j")
+  [ "$(decision "$o")" = deny ] && grep -q 'could not be read as JSON' <<<"$o" && pass "jq parse failure denies: $(printf '%s' "$j" | tr '\n' '~')" || fail "jq parse failure not denied: $(printf '%s' "$j" | tr '\n' '~') -> $o"
+done
+fresh; [ -z "$(decision "$(run_hook "$PRE" "$(bash_json 'ls -la')")")" ] && pass "control: valid hook input runs" || fail "valid input blocked"
 
 echo "--- a repository's settings env cannot redirect governance ---"
 envcase() { # <file under repo/.claude> <json> -> output of the pre hook for a call in repo/sub

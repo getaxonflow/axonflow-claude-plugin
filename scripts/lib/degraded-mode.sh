@@ -848,6 +848,8 @@ axonflow_catastrophic_reason() {
 # is missing, reading tool_name and command with sed (one-line hook JSON).
 axonflow_catastrophic_reason_nojq() {
   local input="$1" r tool cmd
+  # Empty input carries no call.
+  case "$input" in *[![:space:]]*) ;; *) return 1 ;; esac
   # One fail-closed reading of the hook JSON (_axonflow_json_command): what
   # it cannot read for sure is denied, whatever the tool.
   r=$(printf '%s' "$input" | _axonflow_json_command)
