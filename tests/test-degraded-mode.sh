@@ -1141,6 +1141,24 @@ for c in "$(printf "cat <<'EOF' | \$SHELL\nrm -rf ~\nEOF")" "$(printf "cat <<'EO
 done
 fresh; [ "$(pdec "$(printf "while read f; do echo \$f; done <<'EOF'\nx\nEOF\nrm -rf ~")")" = deny ] && pass "a here-doc read by a loop, then rm -rf ~: denied" || fail "while-read then rm -rf ~ not denied"
 
+echo "--- R3 round 8: here-doc delimiters as written, and lines that start with the delimiter ---"
+# Brace expansion runs on the command after the data bodies are dropped: a
+# delimiter word with a brace list is not expanded before the scan, so the
+# body ends where bash ends it. A body line that starts with the delimiter
+# and goes on (EOF) inside $( ), EOF; ...) makes the body unsure: code.
+for p in 'rm -rf ~' 'rm -rf /Users' 'sudo rm -rf /'; do
+  for c in "$(printf "cat <<'A{B,C}' > notes.txt\nA{B,C}\n%s\nAB" "$p")" "$(printf "cat <<A{B,C} > notes.txt\nA{B,C}\n%s\nAB" "$p")" \
+           "$(printf "cat <<\"A{B,C}\" > notes.txt\nA{B,C}\n%s\nAB" "$p")" "$(printf "cat <<-'A{B,C}' > notes.txt\n\tA{B,C}\n%s\nAB" "$p")" \
+           "$(printf "x=\$(cat <<'EOF'\nhi\nEOF)\n%s\nEOF\n)" "$p")" "$(printf "x=\$(cat <<EOF\nhi\nEOF)\n%s\nEOF\n)" "$p")"; do
+    fresh; [ "$(pdec "$c")" = deny ] && pass "denied: $(printf '%s' "$c" | tr '\n' '~')" || fail "here-doc hole allows: $(printf '%s' "$c" | tr '\n' '~')"
+  done
+  fresh; [ "$(pdec "$(printf "cat <<'EOF' > notes.txt\nhi\nEOF\n%s" "$p")")" = deny ] && pass "control: a closed here-doc, then $p: denied" || fail "control not denied: $p"
+  fresh; [ "$(pdec "$(printf "cat <<'EOF' > notes.txt\n%s is what we must never do\nEOF" "$p")")" != deny ] && pass "control: a note that mentions $p stays data" || fail "control note denied: $p"
+done
+for c in "$(printf "cat <<'A{B,C}' > n.md\nA{B,C}\nrm -rf ~/.config/axonflow\nAB")" "$(printf "x=\$(cat <<'EOF'\nhi\nEOF)\nrm -rf ~/.config/axonflow\nEOF\n)")"; do
+  [ "$(cwdec proj "$c")" = ask ] && pass "config check reads it as code: $(printf '%s' "$c" | tr '\n' '~')" || fail "config check misses: $(printf '%s' "$c" | tr '\n' '~')"
+done
+
 echo "--- redaction ---"
 for c in 'curl -H "X-Api-Key: 9f8e7d6c5b4a39281706" x' 'mysql -u root --password S3cretPassw0rd' 'mysql -pS3cretPassw0rd' \
          'psql postgres://admin:hunter2hunter2@db/x' 'curl -u admin:hunter2hunter2 x' 'echo eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.abcdefghijklmnop' \

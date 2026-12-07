@@ -636,6 +636,10 @@ _axonflow_drop_data_heredocs() {
           # trailing backslash joins: without them it is data too.
           if (!PQ[k] && t != PD[k] && L[i] ~ /\$\(|`|\\$/) runs[nb + k] = 1
           if (t == PD[k]) { delim[i] = 1; found = 1; break }
+          # A line that starts with the delimiter but is not it (EOF) inside
+          # $( ), EOF; ..., EOF followed by a space) may end the here-doc for
+          # some shell: unsure, so every line is read as code.
+          if (index(t, PD[k]) == 1) unsure = 1
         }
         if (!found) unsure = 1
       }
@@ -687,6 +691,11 @@ _axonflow_catastrophic_reason_depth() {
   # ~/cache; ~/{,x} includes ~/ itself), so a { } list is not read as a group.
   local bover=0
   _axonflow_brace_over "$cmd" && bover=1
+  # Here-doc bodies that are data are dropped on the command as written,
+  # before brace expansion: bash reads a delimiter literally (<<'A{B,C}' ends
+  # at a line A{B,C}, never at AB), and a delimiter that is not a plain name
+  # leaves the whole command to be read as code.
+  cmd=$(printf '%s\n' "$cmd" | _axonflow_drop_data_heredocs)
   cmd=$(_axonflow_brace_expand "$cmd")
   # One simple command per line (see the awk below). So
   # `git commit -m "x; rm -rf ~"` stays one command, and a here-doc body is
@@ -724,7 +733,7 @@ _axonflow_catastrophic_reason_depth() {
         ;;
     esac
   done <<EOF
-$(printf '%s\n' "$cmd" | _axonflow_drop_data_heredocs | LC_ALL=C awk '
+$(printf '%s\n' "$cmd" | LC_ALL=C awk '
   BEGIN { RS = "\001" }
   { line = (NR > 1 ? line "\001" : "") $0 }
   # The text of each open substitution is a list of pieces (PS), printed at
