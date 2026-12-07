@@ -994,6 +994,98 @@ run_hook "$PRE" "$(bash_json 'ls' s-rot3)" >/dev/null
 [ -z "$(ls -A "$T/h/rot-dir")" ] && [ -f "$T/h/.config/axonflow/degraded-audit.jsonl.1" ] && [ "$(wc -c < "$T/h/.config/axonflow/degraded-audit.jsonl" | tr -d ' ')" -lt 10000 ] \
   && pass "a .1 symlink to a directory: rotation still happens, nothing moves into the directory" || fail "symlink-to-dir at .1"
 
+echo "--- R3 round 6: latency (every case under 2 s; past the budget, ask) ---"
+# As f7 measured it: the call runs in a project directory, HOME outside the
+# plugin's tree, with lines that name paths, globs and brace lists.
+now() { perl -MTime::HiRes=time -e 'printf "%.3f", time'; }
+pjson() { jq -cn --arg c "$1" --arg d "$T/h/proj" '{tool_name: "Bash", tool_input: {command: $c}, session_id: "s-r6", cwd: $d}'; }
+timed() { # <expected decision or ""> <label> <command>
+  local t0 t1 o d el
+  fresh; mkdir -p "$T/h/proj"
+  t0=$(now); o=$(cd "$T/h/proj" && run_hook "$PRE" "$(pjson "$3")"); t1=$(now)
+  d=$(decision "$o"); el=$(echo "$t1 - $t0" | bc)
+  if [ "$d" = "$1" ] && [ "$(echo "$el < 2" | bc)" = 1 ]; then pass "$2: ${d:-allowed} in ${el}s"; else fail "$2: decision '${d}' (want '$1') in ${el}s"; fi
+}
+F7='fix: read ~/.config/app and /tmp/x/y paths, see src/a/b.ts and docs/c.md for {a,b} cases'
+hd() { local i; for ((i = 0; i < $1; i++)); do printf '%s\n' "$F7"; done; }
+args() { local i; for ((i = 0; i < $2; i++)); do printf " $1" "$i"; done; }
+timed "" "a 200-line here-doc" "$(printf "cat <<'EOF' > notes.md\n%sEOF" "$(hd 200)")"
+timed "" "a 200-line unquoted here-doc" "$(printf "cat <<EOF > notes.md\n%sEOF" "$(hd 200)")"
+timed "" "ls with 500 arguments" "ls$(args 'f%d' 500)"
+timed "" "git add of 300 files" "git add$(args 'src/components/module%03d/index.tsx' 300)"
+timed "" "a commit message of 60 such lines" "$(printf "git commit -m \"\$(cat <<'EOF'\n%sEOF\n)\"" "$(hd 60)")"
+timed "" "500 relative globs" "ls$(args 'src/*/mod%d*.ts' 500)"
+timed "" "1000 short commands" "$(for ((i = 0; i < 1000; i++)); do printf 'echo %d;' "$i"; done)"
+timed deny "a 150-line here-doc, then rm -rf ~" "$(printf "cat <<'EOF' > n.md\n%sEOF\nrm -rf ~" "$(hd 150)")"
+timed deny "2000 arguments, then rm -rf ~" "ls$(args 'f%d' 2000); rm -rf ~"
+timed "" "a 4000-character word before a brace list" "echo $(printf 'A%.0s' $(seq 4000)){$(printf ',%.0s' $(seq 400))}"
+timed ask "700 absolute paths: past the word budget" "ls$(args '/tmp/w%d' 700)"
+timed ask "a 1200-character path pattern" "ls /$(printf 'a*%.0s' $(seq 600))"
+fresh; mkdir -p "$T/h/proj"; t0=$(now); o=$(cd "$T/h/proj" && run_hook "$PRE" "$(pjson "echo $(printf 'x%.0s' $(seq 270000))")"); t1=$(now)
+if [ "$(decision "$o")" = ask ] && grep -q 'could not check this call in time' <<<"$o" && [ "$(echo "$t1 - $t0 < 2" | bc)" = 1 ]; then
+  pass "a command past the size budget is asked at once, as too long to check"
+else fail "size budget: $(decision "$o") in $(echo "$t1 - $t0" | bc)s: $(printf '%s' "$o" | cut -c1-160)"; fi
+# The time budget: a check that starts out of time asks, never allows.
+o=$(cd "$T/h" && HOME="$T/h" bash -c '. "$1"; SECONDS=100; _AXF_CHECK_T0=30; _axonflow_out_of_time && echo over; axonflow_catastrophic_reason Bash "{\"command\":\"ls\"}"; echo; axonflow_touches_protected_config Bash "{\"command\":\"ls /tmp\"}" /tmp' _ "$LIB")
+[ "$o" = "over
+__AXF_SLOW__
+a command too long or complex to check in time" ] && pass "out of time: the seatbelt returns the slow rule, the config check asks" || fail "time budget: $o"
+o=$(HOME="$T/h" bash -c '. "$1"; _AXF_CHECK_T0="a[\$(echo injected >&2)]"; _axonflow_out_of_time && echo over' _ "$LIB" 2>&1)
+[ -z "$o" ] && pass "a non-numeric _AXF_CHECK_T0 is ignored, never evaluated" || fail "T0 evaluated: $o"
+
+echo "--- R3 round 6: brace lists, \$'..' escapes, '..' under ~, wrappers and shells ---"
+for c in "echo $(printf '{a,b}%.0s' $(seq 20)); rm -rf ~/.config/axon{flow,x}" 'rm -rf ~/.config/axo{n,}flo{w,}' 'rm -rf ~/.config/axonflo{v..x}' \
+         "node scripts/hosted-link.mjs --unl\$'\\151'nk" "node scripts/hosted-link.mjs --unl\$'\\u0069'nk" "node scripts/hosted-link.mjs --unl\$'\\U00000069'nk" \
+         'cat .c*/settings.json' 'rm -rf .cla*/s*'; do
+  fresh; mkdir -p "$T/h/proj"; d=$(decision "$(cd "$T/h/proj" && run_hook "$PRE" "$(pjson "$c")")")
+  [ "$d" = ask ] && pass "asked: $c" || fail "round 6 not asked: $c -> $d"
+done
+for c in 'rm -rf {{~,a},b}' 'rm -rf {~,x}' "echo $(printf '{a,b}%.0s' $(seq 20)); rm -rf {x,~}" 'rm -rf ~/x/../*' 'rm -rf $HOME/Downloads/../*' 'rm -rf ${HOME}/a/b/../../*' \
+         'rm -rf ~/x/..' 'rm -rf ~/../x' 'arch -arm64 rm -rf ~' 'arch -x86_64 -e FOO=1 rm -rf ~' 'setsid rm -rf /' 'stdbuf -o0 rm -rf ~' 'stdbuf -o L rm -rf ~' \
+         "mksh -c 'rm -rf ~'" "rbash -c 'rm -rf ~'" "$(printf 'cat <<EOF | rbash\nrm -rf ~\nEOF')" "$(printf "cat <<'EOF' | rbash\nrm -rf ~\nEOF")" "$(printf "cat <<'EOF' | mksh\nrm -rf ~\nEOF")"; do
+  fresh; [ "$(pdec "$c")" = deny ] && pass "denied: $(printf '%s' "$c" | tr '\n' '~')" || fail "round 6 not denied: $(printf '%s' "$c" | tr '\n' '~')"
+done
+for c in 'echo {a,b}' 'ls src/{a,b}.ts' 'git add src/*.ts' "echo \$'\\u00e9'" 'stdbuf -oL make test' 'arch -arm64 brew install jq' 'rm -rf build/*' 'rm -rf ~/x/../y'; do
+  fresh; mkdir -p "$T/h/proj"; d=$(decision "$(cd "$T/h/proj" && run_hook "$PRE" "$(pjson "$c")")")
+  [ -z "$d" ] && pass "control, not asked: $c" || fail "round 6 false positive: $c -> $d"
+done
+fresh; [ "$(pdec 'cat ~/.claude/settings.json')" = ask ] && pass "a read of ~/.claude/settings.json is still asked" || fail "settings read not asked"
+for c in 'node ./unlinker --unlink' 'bun x.ts --unlink' 'deno run -A x.js --unlink' 'nodejs tool --unlink'; do
+  fresh; [ "$(pdec "$c")" = ask ] && pass "asked (--unlink with a node runtime, no .mjs): $c" || fail "runtime --unlink not asked: $c"
+done
+# A relative glob is skipped only where it cannot reach a protected path:
+# never when the call runs, or a cd in it moves, inside a protected
+# directory or one of its parents.
+cwdec() { # <cwd under the home> <command>
+  fresh; mkdir -p "$T/h/proj" "$T/h/.config/axonflow" "$T/h/.cache/axonflow" "$T/h/.claude/plugins/axonflow" "$T/h/$1"
+  decision "$(cd "$T/h/$1" && run_hook "$PRE" "$(jq -cn --arg c "$2" --arg d "$T/h/$1" '{tool_name: "Bash", tool_input: {command: $c}, session_id: "s-r6c", cwd: $d}')")"
+}
+for wc in 'proj|cd ~/.config && rm -rf ax*' 'proj|cd ~/.config/axonflow && rm -f *' 'proj|cd ~/.claude/plugins && rm -rf a*' 'proj|cd ~/.config; rm -rf */' \
+          '.config|rm -rf ax*' '.config|rm -rf *' '.config/axonflow|rm -f *' '.claude/plugins|rm -rf a*' '.cache|rm -rf */throttle*' '.|rm -rf */axonflow' \
+          'proj|cd /tmp && cd ~/.config && rm -rf a?onflow' 'proj|pushd ~/.config && rm -rf ax*' 'proj|cd $HOME/.config && rm -rf ax*' '.|cd .config && rm -rf ax*'; do
+  [ "$(cwdec "${wc%%|*}" "${wc#*|}")" = ask ] && pass "asked, in ${wc%%|*}: ${wc#*|}" || fail "relative glob near a protected path not asked: $wc"
+done
+
+for c in 'cat s*.json' 'rm -f s?ttings.json'; do
+  [ "$(cwdec proj/.claude "$c")" = ask ] && pass "asked, in a project's .claude: $c" || fail "relative glob in .claude not asked: $c"
+done
+for wc in 'proj|cd ~/proj && rm -rf build/*' 'proj|rm -rf dist/*'; do
+  [ -z "$(cwdec "${wc%%|*}" "${wc#*|}")" ] && pass "control, not asked, in ${wc%%|*}: ${wc#*|}" || fail "relative glob false positive: $wc"
+done
+o=$(bash -c '. "$1"; _axonflow_brace_expand "rm -rf ~/.config/axo{n,}flo{w,} {{~,a},b} x{1..3}"' _ "$LIB")
+[ "$o" = "rm -rf ~/.config/axonflow ~/.config/axonflo ~/.config/axoflow ~/.config/axoflo b ~ a x*" ] && pass "brace expansion: two lists combine, lists nest, a sequence reads as *" || fail "brace expansion: $o"
+o=$(bash -c '. "$1"; _axonflow_brace_expand "echo $(printf "{a,b}%.0s" $(seq 20)) ~/{x,y}"' _ "$LIB")
+case "$o" in "echo "*"*"*" ~/x ~/y") pass "past 64 words a list reads as *, and the next word still expands" ;; *) fail "brace cap: $(printf '%s' "$o" | cut -c1-120)" ;; esac
+for s in '/a/b/c' '//x//' '' '"he said" '"'"'x'"'"' y' "$(printf 'a\nb"c d\t e')" '*x?y*'; do
+  o=$(bash -c '. "$1"; s="$2"; _axonflow_split_join_v "$s" / ""; a=$_AXF_SJN; t="${s//[!\/]/}"; _axonflow_split_join_v "$s" "\"'"'"'" ""; b=$_AXF_SJ; _axonflow_split_join_v "$s" "*?" " "; c=$_AXF_SJ
+    [ "$a" = "${#t}" ] && [ "$b" = "${s//[\"$3]/}" ] && [ "$c" = "${s//[*?]/ }" ] && echo same' _ "$LIB" "$s" "'")
+  [ "$o" = same ] && pass "split/join matches the substitution it replaces: $(printf '%s' "$s" | tr '\n\t' '~~')" || fail "split/join differs: $s"
+done
+for pr in 'rm${IFS}-rf${IFS}~|${IFS}| ' 'v=$X/$X|$X|/tmp/a&b\c' 'a*b[c]|[c]|\x' 'x$"y"|$"|"' 'a.b.c|.|x&y'; do
+  o=$(bash -c '. "$1"; IFS="|" read -r s f r <<<"$2"; p=$(printf "p%.0s" $(seq 1100)); _axonflow_lit_sub_v "$s" "$f" "$r"; a=$_AXF_LS; _axonflow_lit_sub_v "$p$s" "$f" "$r"; [ "$a" = "${_AXF_LS#$p}" ] && echo same' _ "$LIB" "$pr")
+  [ "$o" = same ] && pass "literal substitution, short and long paths agree: $pr" || fail "literal substitution differs: $pr"
+done
+
 echo "--- redaction ---"
 for c in 'curl -H "X-Api-Key: 9f8e7d6c5b4a39281706" x' 'mysql -u root --password S3cretPassw0rd' 'mysql -pS3cretPassw0rd' \
          'psql postgres://admin:hunter2hunter2@db/x' 'curl -u admin:hunter2hunter2 x' 'echo eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.abcdefghijklmnop' \

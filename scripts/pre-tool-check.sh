@@ -121,11 +121,15 @@ axonflow_require $AXONFLOW_DEGRADED_FUNCTIONS || _axf_load_fail "scripts/lib/deg
       fi
       exit 0
     fi
-    if PROTECTED_HIT=$(axonflow_touches_protected_config "$TOOL_NAME" "$TOOL_INPUT" "$HOOK_CWD"); then
-      axonflow_degraded_log host_management "config touch asked: $PROTECTED_HIT" "$TOOL_NAME" "$HOOK_STATEMENT" "$HOOK_SESSION_ID" "$HOOK_CWD"
-      axonflow_pre_ask_unless_denied "This call writes or names Claude Code's settings or AxonFlow's config (${PROTECTED_HIT}), where AxonFlow governance can be switched off. Confirm only if you, not the agent, intended it."
-    fi
+    # The seatbelt answers first: it is local and quick, and a deny must never
+    # wait behind the slower config check (past the hook's timeout Claude
+    # Code runs the call anyway).
+    # Both checks share one time budget (AXONFLOW_CHECK_MAX_SECONDS): past it
+    # the call is asked, never allowed.
+    _AXF_CHECK_T0=$SECONDS
     SEATBELT_RULE=$(axonflow_catastrophic_reason "$TOOL_NAME" "$TOOL_INPUT") || SEATBELT_RULE=""
+    SEATBELT_SLOW=""
+    if [ "$SEATBELT_RULE" = "$AXONFLOW_SLOW_RULE" ]; then SEATBELT_RULE=""; SEATBELT_SLOW=1; fi
     if axonflow_seatbelt_off; then
       # Switched off by the person (~/.config/axonflow/seatbelt-off): every
       # call is logged while the file exists, and what would have been denied
@@ -136,13 +140,23 @@ axonflow_require $AXONFLOW_DEGRADED_FUNCTIONS || _axf_load_fail "scripts/lib/deg
       axonflow_pre_answer deny "$(axonflow_seatbelt_reason "$SEATBELT_RULE")"
       exit 0
     fi
+    if [ -n "$SEATBELT_SLOW" ] && ! axonflow_seatbelt_off; then
+      PROTECTED_HIT="$AXONFLOW_SLOW_REASON"
+      axonflow_degraded_log host_management "config touch asked: $PROTECTED_HIT" "$TOOL_NAME" "$HOOK_STATEMENT" "$HOOK_SESSION_ID" "$HOOK_CWD"
+      axonflow_pre_ask_unless_denied "AxonFlow could not check this call in time (${PROTECTED_HIT}). Confirm only if you, not the agent, intended it."
+    elif PROTECTED_HIT=$(axonflow_touches_protected_config "$TOOL_NAME" "$TOOL_INPUT" "$HOOK_CWD"); then
+      axonflow_degraded_log host_management "config touch asked: $PROTECTED_HIT" "$TOOL_NAME" "$HOOK_STATEMENT" "$HOOK_SESSION_ID" "$HOOK_CWD"
+      axonflow_pre_ask_unless_denied "This call writes or names Claude Code's settings or AxonFlow's config (${PROTECTED_HIT}), where AxonFlow governance can be switched off. Confirm only if you, not the agent, intended it."
+    fi
     if [ -n "${_AXF_ASK_NOW:-}" ]; then
       # The answer could not be buffered (no temp file): deny, never ask, so
       # nothing later can be lost or softened.
       axonflow_pre_answer deny "AxonFlow governance blocked: this call touches Claude Code's settings or AxonFlow's config, and the hook could not create a temporary file to check it safely. Free some disk space or check TMPDIR, then retry."
       exit 0
     fi
-  elif ! axonflow_seatbelt_off && NOJQ_RULE=$(axonflow_catastrophic_reason_nojq "$INPUT"); then
+  elif ! axonflow_seatbelt_off && _AXF_CHECK_T0=$SECONDS && NOJQ_RULE=$(axonflow_catastrophic_reason_nojq "$INPUT"); then
+    # Without jq there is no ask: a command too complex to check is denied.
+    [ "$NOJQ_RULE" = "$AXONFLOW_SLOW_RULE" ] && NOJQ_RULE="$AXONFLOW_SLOW_REASON"
     # Without jq the seatbelt still runs: a sed read of the command.
     printf '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"%s"}}\n' \
       "$(axonflow_seatbelt_reason "$NOJQ_RULE" | tr -cd 'A-Za-z0-9 ._/~$*:()-,')"
