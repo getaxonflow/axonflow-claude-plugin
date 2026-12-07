@@ -129,8 +129,8 @@ _axonflow_protected_target() {
     [ -n "$t" ] || { t="/"; break; }
   done
   [ "$t" = "/*" ] && t="/"
+  # shellcheck disable=SC2088 # the literal text ~/*
   case "$t" in
-    # shellcheck disable=SC2088 # the literal text ~/*
     /|"~"|"\$HOME"|"\${HOME}"|"~/*") return 0 ;;
     /Users|/home|/root|/Applications|/System|/Library|/opt|/opt/homebrew|/usr|/usr/local|/bin|/sbin|/etc|/var|/private|/private/var|/private/etc|/Volumes|/dev|/boot|/lib|/lib64) return 0 ;;
   esac
