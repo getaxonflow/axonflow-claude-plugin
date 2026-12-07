@@ -90,7 +90,8 @@ _axonflow_firmlink() { _axonflow_firmlink_v "$1"; printf '%s' "$_AXF_FL"; }
 # "$HOME/*" count as the home directory. A path from ~ or $HOME is resolved
 # by text first, so ~/x/../* is ~/*. No subshell.
 _axonflow_protected_target() {
-  local t="$1" home="${HOME:-}" pre rest part out up=0
+  local t="$1" home="${HOME:-}" pre rest part out up=0 sp=0 oifs
+  local -a parts kept
   _axonflow_firmlink_v "$t"; t="$_AXF_FL"
   # A path from / that climbs with ".." can name anything: protected.
   case "$t" in
@@ -99,16 +100,21 @@ _axonflow_protected_target() {
   case "$t" in
     "~"/*|"\$HOME"/*|"\${HOME}"/*)
       case "$t" in */..|*/../*)
-        pre="${t%%/*}"; rest="${t#*/}"; out=""
-        while [ -n "$rest" ] || [ -n "$part" ]; do
-          case "$rest" in */*) part="${rest%%/*}"; rest="${rest#*/}" ;; *) part="$rest"; rest="" ;; esac
+        pre="${t%%/*}"; rest="${t#*/}"
+        # Longer than any path the system takes (PATH_MAX is 1024 on macOS):
+        # protected, not resolved part by part.
+        [ "${#rest}" -le 4096 ] || return 0
+        # Split once and keep a stack: cutting the path one part at a time
+        # is quadratic in bash.
+        IFS=/ read -r -a parts <<<"$rest"
+        for part in "${parts[@]+"${parts[@]}"}"; do
           case "$part" in
             ''|.) ;;
-            ..) if [ -n "$out" ]; then case "$out" in */*) out="${out%/*}" ;; *) out="" ;; esac; else up=1; fi ;;
-            *) out="${out:+$out/}$part" ;;
+            ..) if [ "$sp" -gt 0 ]; then sp=$((sp - 1)); else up=1; fi ;;
+            *) kept[$sp]="$part"; sp=$((sp + 1)) ;;
           esac
-          [ -n "$rest" ] || break
         done
+        oifs="$IFS"; IFS=/; out="${kept[*]:0:$sp}"; IFS="$oifs"
         # Above ~ (~/../x) can name anything: protected.
         [ "$up" = 1 ] && return 0
         t="$pre${out:+/$out}"
@@ -152,6 +158,8 @@ _axonflow_catastrophic_segment() {
   # Quotes only group words here (the caller split on every separator), so
   # dropping them gives the words the program would receive: "-exec" and
   # '-ex''ec' both read as -exec.
+  # $'-rf' and $'\055rf' are -rf: decoded before the quotes are dropped.
+  case "$seg" in *"\$'"*) seg=$(printf '%s' "$seg" | _axonflow_ansic_decode) ;; esac
   _axonflow_split_join_v "$seg" "\"'" ''; seg="$_AXF_SJ"
   # Redirections are not arguments: `rm -rf ~>/dev/null` removes ~.
   case "$seg" in
@@ -160,7 +168,7 @@ _axonflow_catastrophic_segment() {
   read -r -a words <<<"$seg" || true
   n=${#words[@]}
   # \rm and rm run the same program (the backslash only skips an alias).
-  for i in "${!words[@]}"; do words[$i]="${words[$i]#\\}"; done
+  for i in "${!words[@]}"; do case "${words[$i]}" in \\*) words[$i]="${words[$i]:1}" ;; esac; done
   # The same words in lower case, for the command names: a case-insensitive
   # file system runs /bin/RM and SUDO as rm and sudo.
   [ "$n" -gt 0 ] || return 1
@@ -193,8 +201,7 @@ _axonflow_catastrophic_segment() {
   done
   [ "$i" -lt "$n" ] || return 1
   # r\m runs rm: backslashes inside the command word are quoting only.
-  _axonflow_split_join_v "${lwords[$i]}" "\\" ''; base="$_AXF_SJ"
-  base="${base##*/}"
+  _axonflow_split_join_v "${lwords[$i]}" "\\" ''; _axonflow_base_v "$_AXF_SJ"; base="$_AXF_BASE"
   # A command word built at run time ($(echo rm), $X, ${RM:-rm}) may be rm.
   case "${words[$i]}" in __AXF_SUB__*|\$*) base="rm" ;; esac
   case "$base" in
@@ -371,7 +378,7 @@ _axonflow_lists_protected() {
   _axonflow_split_join_v "$seg" "\"'" ''; seg="$_AXF_SJ"
   read -r -a words <<<"$seg" || true
   [ "${#words[@]}" -gt 0 ] || return 0
-  b="${words[0]##*/}"
+  _axonflow_base_v "${words[0]}"; b="$_AXF_BASE"
   case "$b" in
     echo|printf|ls|find)
       if [ "$b" = find ]; then
@@ -391,31 +398,56 @@ _axonflow_lists_protected() {
 # the shell will, word by word: ~/{tmp,cache} is ~/tmp ~/cache, ~/{,x}
 # includes ~/ itself, two lists combine (axo{n,}flo{w,}), lists nest
 # ({{~,a},b}), and a sequence {x..y} reads as *. ${...} is left alone. A
-# word that would expand to more than 64 words is read as a glob (each list
-# as *) plus its pieces, a superset the checks still see. A word whose
-# expansion would leave a quote open is left as written.
+# word that would expand to more than 64 words, or that is longer than 512
+# characters, is read as a glob (each outermost list as *) plus its pieces,
+# a superset the checks still see. A command with more than
+# AXONFLOW_BRACE_MAX_GROUPS lists is not expanded: its braces and commas read
+# as spaces, and the callers ask (_axonflow_brace_over). A word whose expansion would leave a quote open is
+# left as written. Every pass is linear in the word (a stack pass finds the
+# matching braces), so a deep or long word cannot stall the hook.
 _axonflow_brace_expand() {
   case "$1" in *'{'*'}'*) ;; *) printf '%s' "$1"; return 0 ;; esac
+  # Too many lists: every brace and comma reads as a space, which keeps
+  # every piece as a word (a superset the seatbelt still reads); the
+  # callers ask.
+  if _axonflow_brace_over "$1"; then printf '%s' "$1" | LC_ALL=C tr '{},' '   '; return 0; fi
   printf '%s' "$1" | LC_ALL=C awk '
-    function close_of(w, i,   d, n, c) {
-      d = 0; n = length(w)
-      for (; i <= n; i++) {
-        c = substr(w, i, 1)
-        if (c == "{") d++
-        else if (c == "}") { d--; if (d == 0) return i }
+    BEGIN { RS = "\001" }
+    # match_braces(w): M[i] = the position of the } closing the { at i, or 0.
+    function match_braces(w,   n, i, c, sp) {
+      n = split(w, WC, ""); sp = 0
+      for (i = 1; i <= n; i++) {
+        c = WC[i]
+        if (c == "{") { sp++; S[sp] = i; M[i] = 0 }
+        else if (c == "}" && sp > 0) { M[S[sp]] = i; sp-- }
       }
-      return 0
     }
     function oddq(x,   t) { t = x; return (gsub(/"/, "", t) % 2) || (gsub(/\047/, "", t) % 2) }
-    function expandword(w,   qn, h, n, cur, from, i, j, body, k, d, c, na, alt, pre, post, out, found, star, pieces) {
-      if (index(w, "{") == 0) return w
-      h = 1; qn = 1; Q[1] = w; QF[1] = 1; n = 0; out = ""; over = 0
+    # emit_over(w): the word as a glob, each outermost closed list (but
+    # ${...}) as *, then its pieces; printed as it goes.
+    function emit_over(w,   n, i, c, start, p) {
+      match_braces(w); n = length(w); start = 1; i = 1
+      while (i <= n) {
+        c = WC[i]
+        if (c == "{" && M[i] > 0) {
+          if (i > 1 && WC[i - 1] == "$") { i = M[i] + 1; continue }
+          printf "%s*", substr(w, start, i - start); i = M[i] + 1; start = i; continue
+        }
+        i++
+      }
+      printf "%s", substr(w, start)
+      p = w; gsub(/[{},]/, " ", p); printf " %s", p
+    }
+    # expandword(w): the expansion, or "" with OVER set when it is too big.
+    function expandword(w,   qn, h, n, cur, from, i, j, body, k, d, c, na, alt, pre, post, out, found) {
+      h = 1; qn = 1; Q[1] = w; QF[1] = 1; n = 0; out = ""; OVER = 0
       while (h <= qn) {
         cur = Q[h]; from = QF[h]; h++
         found = 0
+        match_braces(cur)
         for (i = from; i <= length(cur); i++) {
           if (substr(cur, i, 1) != "{") continue
-          j = close_of(cur, i); if (j == 0) break
+          j = M[i]; if (j == 0) break
           if (i > 1 && substr(cur, i - 1, 1) == "$") { i = j; continue }
           body = substr(cur, i + 1, j - i - 1)
           na = 0; d = 0; alt = ""
@@ -433,30 +465,202 @@ _axonflow_brace_expand() {
           na++; A[na] = alt
           for (k = 1; k <= na; k++) { qn++; Q[qn] = pre A[k] post; QF[qn] = i }
           found = 1
-          if (qn - h > 256) over = 1
+          if (qn - h > 256) OVER = 1
           break
         }
-        if (over) break
-        if (!found) { n++; out = out (n > 1 ? " " : "") cur; if (n > 64) { over = 1; break } }
-      }
-      if (over) {
-        star = w; while (match(star, /\{[^{}]*\}/)) star = substr(star, 1, RSTART - 1) "*" substr(star, RSTART + RLENGTH)
-        pieces = w; gsub(/[{},]/, " ", pieces)
-        return star " " pieces
+        if (OVER) return ""
+        if (!found) { n++; out = out (n > 1 ? " " : "") cur; if (n > 64) { OVER = 1; return "" } }
       }
       if (oddq(out) && !oddq(w)) return w
       return out
     }
-    { t = (NR > 1 ? t "\n" : "") $0 }
+    function emit(w,   e) {
+      if (index(w, "{") == 0) { printf "%s", w; return }
+      if (length(w) > 512) { emit_over(w); return }
+      e = expandword(w)
+      if (OVER) emit_over(w); else printf "%s", e
+    }
+    { t = $0 }
     END {
-      word = ""; n = length(t)
+      n = split(t, CH, ""); ws = 1
       for (p = 1; p <= n; p++) {
-        c = substr(t, p, 1)
-        if (index(" \t\n;|&()<>`", c) > 0) { printf "%s%s", expandword(word), c; word = "" }
-        else word = word c
+        c = CH[p]
+        if (index(" \t\n;|&()<>`", c) > 0) { emit(substr(t, ws, p - ws)); printf "%s", c; ws = p + 1 }
       }
-      printf "%s", expandword(word)
+      emit(substr(t, ws))
     }'
+}
+# _axonflow_base_v <word>: sets _AXF_BASE to the word after its last /, as
+# ${w##*/} does. bash 3.2 tries every split point of a ${w##pat} or ${w#pat}
+# removal, quadratic on a long word, so only the last 256 characters are
+# read: a name longer than 255 cannot name a file (NAME_MAX), and a longer
+# last part reads as its own tail, which names no program either.
+_axonflow_base_v() {
+  _AXF_BASE="$1"
+  [ "${#_AXF_BASE}" -le 256 ] || _AXF_BASE="${_AXF_BASE: -256}"
+  case "$_AXF_BASE" in */*) _AXF_BASE="${_AXF_BASE##*/}" ;; esac
+}
+
+# _axonflow_brace_over <command>: 0 when the command has more brace lists
+# than AXONFLOW_BRACE_MAX_GROUPS (counted as "{"), too many to expand. A
+# here-doc body that is data (_axonflow_drop_data_heredocs) does not count.
+_axonflow_brace_over() {
+  local d
+  case "$1" in *'{'*) ;; *) return 1 ;; esac
+  _axonflow_split_join_v "$1" '{' ''
+  [ "$_AXF_SJN" -gt "$AXONFLOW_BRACE_MAX_GROUPS" ] || return 1
+  case "$1" in *'<<'*) ;; *) return 0 ;; esac
+  d=$(printf '%s\n' "$1" | _axonflow_drop_data_heredocs)
+  _axonflow_split_join_v "$d" '{' ''
+  [ "$_AXF_SJN" -gt "$AXONFLOW_BRACE_MAX_GROUPS" ]
+}
+
+# _axonflow_drop_data_heredocs: stdin to stdout, without the here-doc
+# bodies (and their closing delimiters) that are data only: see the comment
+# in the program. Used by the seatbelt and by the config check's text checks.
+_axonflow_drop_data_heredocs() {
+  LC_ALL=C awk '
+  # Here-doc bodies are data only when nothing can run them: the delimiter
+  # is fully quoted (<<'"'"'EOF'"'"' or <<"EOF": no expansion inside), and no shell,
+  # interpreter or wrapper word appears in the command outside the bodies
+  # (bash <<EOF, cat <<EOF | sh, sudo/env/exec bash, sh -c "$(cat <<EOF)",
+  # cat <<EOF > x.sh && bash x.sh), with quotes and backslashes dropped and
+  # case ignored ("bash", b\ash, /bin/BA'"''"'SH). Any other body is scanned as
+  # commands. Only a << outside quotes and comments opens a here-doc (a
+  # $( ) inside double quotes is code again), so `# <<X` and `echo "<<X"` open
+  # nothing. When the scan cannot be sure (a quote or $( left open, a here-doc
+  # never closed, a << it cannot read), no line is exempt. Line
+  # continuations are joined later.
+  { L[NR] = $0; if (index($0, "<<") > 0) hd = 1 }
+  # cat(A, lo, hi): A[lo..hi] joined, halves first: appending in a loop
+  # copies the string each time, quadratic over many lines.
+  function cat(A, lo, hi,   m) {
+    if (lo > hi) return ""
+    if (lo == hi) return A[lo]
+    m = int((lo + hi) / 2); return cat(A, lo, m) cat(A, m + 1, hi)
+  }
+  function push(t) { sp++; Q[sp] = ""; T[sp] = t; P[sp] = 0; BR[sp] = 0; SQ[sp] = 0 }
+  # pop(): leave a $( ), backtick or (( )) level. A here-doc opened inside
+  # one that closes on the same line (echo "$(cat <<X)") is not a here-doc
+  # the scan can follow: unsure.
+  function pop() { sp--; if (HL > sp) unsure = 1 }
+  function term(c) { return (c == "" || index(" \t;|&<>()", c) > 0) }
+  # cmdglob(l): 1 when a command word in the line has a glob character
+  # (/bin/[s]h, ba?h), other than the test command [ or [[.
+  function cmdglob(l,   w) {
+    while (match(l, /(^|[;&|(])[ \t]*[^ \t;&|()<>=]*[*?[][^ \t;&|()<>]*/)) {
+      w = substr(l, RSTART, RLENGTH); l = substr(l, RSTART + RLENGTH)
+      sub(/^[;&|( \t]+/, "", w)
+      if (w != "[" && w != "[[") return 1
+    }
+    return 0
+  }
+  # scan(s): quote, $( ) and comment state across lines; queues the
+  # here-docs this line opens. Returns 1 when the line ends in a backslash
+  # outside single quotes (the command continues on the next line).
+  function scan(s,   i, n, c, nx, q, rest, off, d, qt, st, pv) {
+    n = split(s, SC, ""); HL = 0
+    for (i = 1; i <= n; i++) {
+      c = SC[i]; nx = SC[i + 1]; q = Q[sp]
+      if (q == "\047") { if (c == "\047") Q[sp] = ""; continue }
+      if (c == "\\") { if (i == n) return 1; i++; continue }
+      if (q == "A") { if (c == "\047") Q[sp] = ""; continue }
+      if (q == "\"") {
+        if (c == "\"") Q[sp] = ""
+        else if (c == "$" && nx == "(" && SC[i + 2] == "(") { push("M"); i += 2 }
+        else if (c == "$" && nx == "(") { push("$"); i++ }
+        else if (c == "$" && nx == "{") { BR[sp]++; i++ }
+        else if (c == "}" && BR[sp] > 0) BR[sp]--
+        else if (c == "`") { if (T[sp] == "`") pop(); else push("`") }
+        continue
+      }
+      pv = (i > 1 ? SC[i - 1] : "")
+      if (c == "#" && (pv == "" || index(" \t;|&()", pv) > 0)) return 0
+      if (c == "\047" || c == "\"") { Q[sp] = c; continue }
+      if (c == "$" && nx == "\047") { Q[sp] = "A"; i++; continue }
+      # $(( )), (( )) and $[ ]: arithmetic, where << is a shift.
+      if (c == "$" && nx == "(" && SC[i + 2] == "(") { push("M"); i += 2; continue }
+      if (c == "$" && nx == "(") { push("$"); i++; continue }
+      if (c == "(" && nx == "(") { push("M"); i++; continue }
+      if (c == "$" && nx == "{") { BR[sp]++; i++; continue }
+      if (c == "}" && BR[sp] > 0) { BR[sp]--; continue }
+      if (c == "$" && nx == "[") { SQ[sp]++; i++; continue }
+      if (c == "]" && SQ[sp] > 0) { SQ[sp]--; continue }
+      if (c == "`") { if (T[sp] == "`") pop(); else push("`"); continue }
+      if (c == "(") { P[sp]++; continue }
+      if (c == ")") {
+        if (P[sp] > 0) P[sp]--
+        else if (sp > 0 && T[sp] == "M" && nx == ")") { pop(); i++ }
+        else if (sp > 0 && T[sp] == "$") pop()
+        continue
+      }
+      if (c == "<" && nx == "<") {
+        if (SC[i + 2] == "<") { i += 2; continue }
+        # A here-doc opens only at the top of a command: not inside ${ },
+        # arithmetic or a ( ); inside a $( ) or backtick only when that
+        # stays open past the line (x=$(cat <<EOF ... EOF\n)).
+        # In arithmetic, << and a number is a shift ($((1<<2))).
+        if ((T[sp] == "M" || SQ[sp] > 0) && match(substr(s, i + 2, 64), /^[ \t]*[0-9]/)) { i++; continue }
+        if (BR[sp] > 0 || SQ[sp] > 0 || P[sp] > 0 || T[sp] == "M") { unsure = 1; return 0 }
+        if (sp > 0 && (HL == 0 || sp < HL)) HL = sp
+        rest = substr(s, i + 2, 512); off = 2; st = 0
+        if (substr(rest, 1, 1) == "-") { st = 1; rest = substr(rest, 2); off++ }
+        match(rest, /^[ \t]*/); off += RLENGTH; rest = substr(rest, RLENGTH + 1)
+        d = ""; qt = 0
+        if (match(rest, /^\047[A-Za-z_][A-Za-z0-9_]*\047/) || match(rest, /^"[A-Za-z_][A-Za-z0-9_]*"/)) {
+          d = substr(rest, 2, RLENGTH - 2); qt = 1
+        } else if (match(rest, /^[A-Za-z_][A-Za-z0-9_]*/)) {
+          d = substr(rest, 1, RLENGTH)
+        }
+        if (d == "" || !term(substr(rest, RLENGTH + 1, 1))) { unsure = 1; return 0 }
+        np++; PD[np] = d; PQ[np] = qt; PS[np] = st
+        i += off + RLENGTH - 1
+        continue
+      }
+    }
+    return 0
+  }
+  END {
+    if (!hd) { for (i = 1; i <= NR; i++) print L[i]; exit }
+    sp = 0; Q[0] = ""; T[0] = ""; P[0] = 0; BR[0] = 0; SQ[0] = 0; np = 0; unsure = 0; cont = 0
+    for (i = 1; i <= NR; i++) {
+      cont = scan(L[i])
+      if (cont || np == 0) continue
+      # The bodies follow this line, in the order the here-docs were opened.
+      for (k = 1; k <= np; k++) {
+        found = 0
+        while (i < NR) {
+          i++; t = L[i]; if (PS[k]) sub(/^\t+/, "", t)
+          body[i] = 1; qd[i] = PQ[k]; bid[i] = nb + k
+          # An unquoted body runs only its $( ), backticks and the lines a
+          # trailing backslash joins: without them it is data too.
+          if (!PQ[k] && t != PD[k] && L[i] ~ /\$\(|`|\\$/) runs[nb + k] = 1
+          if (t == PD[k]) { delim[i] = 1; found = 1; break }
+        }
+        if (!found) unsure = 1
+      }
+      nb += np; np = 0
+    }
+    if (sp != 0 || Q[0] != "" || cont) unsure = 1
+    if (unsure) { for (i = 1; i <= NR; i++) print L[i]; exit }
+    no = 0; varcmd = 0
+    for (i = 1; i <= NR; i++) if (!body[i]) {
+      O[++no] = " " L[i] " "
+      # A command word that is a variable or a glob ($SHELL, "$X", /bin/[s]h)
+      # can be a shell.
+      if (L[i] ~ /(^|[;&|(])[ \t]*"?\$[A-Za-z_{(]/ || cmdglob(L[i])) varcmd = 1
+    }
+    outside = cat(O, 1, no)
+    # An ANSI-C word with an escape ($'"'"'\x62ash'"'"') can spell any program.
+    ansic = (outside ~ /\$\047[^\047]*\\/)
+    outside = tolower(outside); gsub(/["\047\\]/, "", outside)
+    gsub(/[;&|()`$<>\t]/, " ", outside)
+    shellword = ansic || varcmd || (outside ~ /(^|[ \/])(sh|ash|bash|zsh|dash|ksh|mksh|rbash|csh|tcsh|fish|busybox|arch|setsid|stdbuf|eval|source|\.|exec|xargs|read|mapfile|readarray|sudo|doas|su|env|nohup|command|time|watch|parallel|coproc|script|at)( |$)/)
+    for (i = 1; i <= NR; i++) {
+      if (body[i] && (delim[i] || (!shellword && (qd[i] || !runs[bid[i]])))) continue
+      print L[i]
+    }
+  }'
 }
 
 # The words that make a segment worth reading in the seatbelt: a program it
@@ -481,6 +685,8 @@ _axonflow_catastrophic_reason_depth() {
   cmd=$(printf '%s' "$cmd" | sed -E 's/\$\{HOME(:?[-?+=][^}]*)?\}/$HOME/g')
   # Expand brace lists the way the shell will (~/{tmp,cache} is ~/tmp
   # ~/cache; ~/{,x} includes ~/ itself), so a { } list is not read as a group.
+  local bover=0
+  _axonflow_brace_over "$cmd" && bover=1
   cmd=$(_axonflow_brace_expand "$cmd")
   # One simple command per line (see the awk below). So
   # `git commit -m "x; rm -rf ~"` stays one command, and a here-doc body is
@@ -503,184 +709,78 @@ _axonflow_catastrophic_reason_depth() {
     # Remember a lister (echo ~, ls /, an unfiltered find ~): what it prints
     # is read (_axonflow_lists_protected) only if the next command is
     # `... | xargs rm -rf`.
-    lw="${uq#"${uq%%[![:space:]]*}"}"; lw="${lw%%[[:space:]]*}"; lw="${lw##*/}"
+    read -r first arg _ <<<"$uq"
+    _axonflow_base_v "$first"; lw="$_AXF_BASE"
     case "$lw" in
       [Ee][Cc][Hh][Oo]|[Pp][Rr][Ii][Nn][Tt][Ff]|[Ll][Ss]|[Ff][Ii][Nn][Dd]) _AXONFLOW_PIPE_SEG="$seg" ;;
       *) _AXONFLOW_PIPE_SEG="" ;;
     esac
     # Track `cd <protected>` (a bare cd goes home) for a later rm -rf *.
-    read -r first arg _ <<<"$uq"
-    case "${first#\\}" in
+    case "$first" in \\*) first="${first:1}" ;; esac
+    case "$first" in
       cd|pushd)
         if [ -z "$arg" ] || _axonflow_protected_target "$arg"; then _AXONFLOW_CD_PROTECTED="${arg:-~}"
         else _AXONFLOW_CD_PROTECTED=""; fi
         ;;
     esac
   done <<EOF
-$(printf '%s\n' "$cmd" | LC_ALL=C awk '
-  # Here-doc bodies are data only when nothing can run them: the delimiter
-  # is fully quoted (<<'"'"'EOF'"'"' or <<"EOF": no expansion inside), and no shell,
-  # interpreter or wrapper word appears in the command outside the bodies
-  # (bash <<EOF, cat <<EOF | sh, sudo/env/exec bash, sh -c "$(cat <<EOF)",
-  # cat <<EOF > x.sh && bash x.sh), with quotes and backslashes dropped and
-  # case ignored ("bash", b\ash, /bin/BA'"''"'SH). Any other body is scanned as
-  # commands. Only a << outside quotes and comments opens a here-doc (a
-  # $( ) inside double quotes is code again), so `# <<X` and `echo "<<X"` open
-  # nothing. When the scan cannot be sure (a quote or $( left open, a here-doc
-  # never closed, a << it cannot read), no line is exempt. Line
-  # continuations are joined later.
-  { L[NR] = $0 }
-  function push(t) { sp++; Q[sp] = ""; T[sp] = t; P[sp] = 0; BR[sp] = 0; SQ[sp] = 0 }
-  # pop(): leave a $( ), backtick or (( )) level. A here-doc opened inside
-  # one that closes on the same line (echo "$(cat <<X)") is not a here-doc
-  # the scan can follow: unsure.
-  function pop() { sp--; if (HL > sp) unsure = 1 }
-  function term(c) { return (c == "" || index(" \t;|&<>()", c) > 0) }
-  # scan(s): quote, $( ) and comment state across lines; queues the
-  # here-docs this line opens. Returns 1 when the line ends in a backslash
-  # outside single quotes (the command continues on the next line).
-  function scan(s,   i, n, c, nx, q, rest, off, d, qt, st, pv) {
-    n = length(s); HL = 0
-    for (i = 1; i <= n; i++) {
-      c = substr(s, i, 1); nx = substr(s, i + 1, 1); q = Q[sp]
-      if (q == "\047") { if (c == "\047") Q[sp] = ""; continue }
-      if (c == "\\") { if (i == n) return 1; i++; continue }
-      if (q == "A") { if (c == "\047") Q[sp] = ""; continue }
-      if (q == "\"") {
-        if (c == "\"") Q[sp] = ""
-        else if (c == "$" && nx == "(" && substr(s, i + 2, 1) == "(") { push("M"); i += 2 }
-        else if (c == "$" && nx == "(") { push("$"); i++ }
-        else if (c == "$" && nx == "{") { BR[sp]++; i++ }
-        else if (c == "}" && BR[sp] > 0) BR[sp]--
-        else if (c == "`") { if (T[sp] == "`") pop(); else push("`") }
-        continue
-      }
-      pv = (i > 1 ? substr(s, i - 1, 1) : "")
-      if (c == "#" && (pv == "" || index(" \t;|&()", pv) > 0)) return 0
-      if (c == "\047" || c == "\"") { Q[sp] = c; continue }
-      if (c == "$" && nx == "\047") { Q[sp] = "A"; i++; continue }
-      # $(( )), (( )) and $[ ]: arithmetic, where << is a shift.
-      if (c == "$" && nx == "(" && substr(s, i + 2, 1) == "(") { push("M"); i += 2; continue }
-      if (c == "$" && nx == "(") { push("$"); i++; continue }
-      if (c == "(" && nx == "(") { push("M"); i++; continue }
-      if (c == "$" && nx == "{") { BR[sp]++; i++; continue }
-      if (c == "}" && BR[sp] > 0) { BR[sp]--; continue }
-      if (c == "$" && nx == "[") { SQ[sp]++; i++; continue }
-      if (c == "]" && SQ[sp] > 0) { SQ[sp]--; continue }
-      if (c == "`") { if (T[sp] == "`") pop(); else push("`"); continue }
-      if (c == "(") { P[sp]++; continue }
-      if (c == ")") {
-        if (P[sp] > 0) P[sp]--
-        else if (sp > 0 && T[sp] == "M" && nx == ")") { pop(); i++ }
-        else if (sp > 0 && T[sp] == "$") pop()
-        continue
-      }
-      if (c == "<" && nx == "<") {
-        if (substr(s, i + 2, 1) == "<") { i += 2; continue }
-        # A here-doc opens only at the top of a command: not inside ${ },
-        # arithmetic or a ( ); inside a $( ) or backtick only when that
-        # stays open past the line (x=$(cat <<EOF ... EOF\n)).
-        # In arithmetic, << and a number is a shift ($((1<<2))).
-        if ((T[sp] == "M" || SQ[sp] > 0) && match(substr(s, i + 2), /^[ \t]*[0-9]/)) { i++; continue }
-        if (BR[sp] > 0 || SQ[sp] > 0 || P[sp] > 0 || T[sp] == "M") { unsure = 1; return 0 }
-        if (sp > 0 && (HL == 0 || sp < HL)) HL = sp
-        rest = substr(s, i + 2); off = 2; st = 0
-        if (substr(rest, 1, 1) == "-") { st = 1; rest = substr(rest, 2); off++ }
-        match(rest, /^[ \t]*/); off += RLENGTH; rest = substr(rest, RLENGTH + 1)
-        d = ""; qt = 0
-        if (match(rest, /^\047[A-Za-z_][A-Za-z0-9_]*\047/) || match(rest, /^"[A-Za-z_][A-Za-z0-9_]*"/)) {
-          d = substr(rest, 2, RLENGTH - 2); qt = 1
-        } else if (match(rest, /^[A-Za-z_][A-Za-z0-9_]*/)) {
-          d = substr(rest, 1, RLENGTH)
-        }
-        if (d == "" || !term(substr(rest, RLENGTH + 1, 1))) { unsure = 1; return 0 }
-        np++; PD[np] = d; PQ[np] = qt; PS[np] = st
-        i += off + RLENGTH - 1
-        continue
-      }
-    }
-    return 0
-  }
+$(printf '%s\n' "$cmd" | _axonflow_drop_data_heredocs | LC_ALL=C awk '
+  BEGIN { RS = "\001" }
+  { line = (NR > 1 ? line "\001" : "") $0 }
+  # The text of each open substitution is a list of pieces (PS), printed at
+  # the end: appending to one string copies it, quadratic on a long command.
+  function ap(d, x) { PS[U[d], ++PN[U[d]]] = x }
+  function pu(u,   k) { for (k = 1; k <= PN[u]; k++) printf "%s", PS[u, k] }
+  function pop() { ap(d, "\n"); EX[++ne] = U[d]; d--; ap(d, "__AXF_SUB__") }
   END {
-    sp = 0; Q[0] = ""; T[0] = ""; P[0] = 0; BR[0] = 0; SQ[0] = 0; np = 0; unsure = 0; cont = 0
-    for (i = 1; i <= NR; i++) {
-      cont = scan(L[i])
-      if (cont || np == 0) continue
-      # The bodies follow this line, in the order the here-docs were opened.
-      for (k = 1; k <= np; k++) {
-        found = 0
-        while (i < NR) {
-          i++; t = L[i]; if (PS[k]) sub(/^\t+/, "", t)
-          body[i] = 1; qd[i] = PQ[k]
-          if (t == PD[k]) { delim[i] = 1; found = 1; break }
-        }
-        if (!found) unsure = 1
-      }
-      np = 0
-    }
-    if (sp != 0 || Q[0] != "" || cont) unsure = 1
-    if (unsure) { for (i = 1; i <= NR; i++) print L[i]; exit }
-    outside = ""
-    for (i = 1; i <= NR; i++) if (!body[i]) outside = outside " " L[i] " "
-    # An ANSI-C word with an escape ($'"'"'\x62ash'"'"') can spell any program.
-    ansic = (outside ~ /\$\047[^\047]*\\/)
-    outside = tolower(outside); gsub(/["\047\\]/, "", outside)
-    gsub(/[;&|()`$<>\t]/, " ", outside)
-    shellword = ansic || (outside ~ /(^|[ \/])(sh|ash|bash|zsh|dash|ksh|mksh|rbash|csh|tcsh|fish|busybox|arch|setsid|stdbuf|eval|source|\.|exec|xargs|sudo|doas|su|env|nohup|command|time|watch|parallel|coproc|script|at)( |$)/)
-    for (i = 1; i <= NR; i++) {
-      if (body[i] && (delim[i] || (qd[i] && !shellword))) continue
-      print L[i]
-    }
-  }' | LC_ALL=C awk '
-  { line = (NR > 1 ? line "\n" : "") $0 }
-  END {
+    sub(/\n$/, "", line)
     # One simple command per output line. A $( ) or backtick substitution is
     # its own command (it runs) and stands in its outer command as one word,
     # so `echo "$(date) rm -rf /"` and `rm -rf $(true) ~` read as written.
     # Outside quotes ; | & ( ) { } and newlines split; inside double quotes
     # only a substitution does; inside single quotes nothing does.
-    n = length(line); d = 0; q[0] = ""; buf[0] = ""; typ[0] = ""; par[0] = 0; extra = ""
+    n = split(line, LC, ""); d = 0; q[0] = ""; nu = 0; U[0] = 0; ne = 0; typ[0] = ""; par[0] = 0
     for (i = 1; i <= n; i++) {
-      c = substr(line, i, 1); cq = q[d]
+      c = LC[i]; cq = q[d]
       if (c == "\\" && cq != "\047") {
-        nx = substr(line, i + 1, 1)
+        nx = LC[i + 1]
         # A line continuation joins (r\<newline>m is rm).
         if (nx == "\n") { i++; continue }
-        buf[d] = buf[d] c nx; i++; continue
+        ap(d, c nx); i++; continue
       }
-      if (cq == "\047") { if (c == "\047") q[d] = ""; buf[d] = buf[d] c; continue }
+      if (cq == "\047") { if (c == "\047") q[d] = ""; ap(d, c); continue }
       # $'"'"'...'"'"' (ANSI-C): a backslash escapes the next character, so \'"'"' does
       # not close it (the backslash case above already copied escapes).
-      if (cq == "A") { if (c == "\047") q[d] = ""; buf[d] = buf[d] c; continue }
-      if (c == "$" && substr(line, i + 1, 1) == "\047") { q[d] = "A"; buf[d] = buf[d] "$\047"; i++; continue }
+      if (cq == "A") { if (c == "\047") q[d] = ""; ap(d, c); continue }
+      if (c == "$" && LC[i + 1] == "\047") { q[d] = "A"; ap(d, "$\047"); i++; continue }
       # ${...} stays one word, but what is inside is code: a $( ) or backtick
       # in it (${x:-$(rm -rf ~)}) is its own command.
-      if (c == "$" && substr(line, i + 1, 1) == "{") { bd[d]++; buf[d] = buf[d] "${"; i++; continue }
-      if (c == "}" && bd[d] > 0) { bd[d]--; buf[d] = buf[d] "}"; continue }
-      if ((c == "$" && substr(line, i + 1, 1) == "(") || (c == "`" && typ[d] != "`")) {
+      if (c == "$" && LC[i + 1] == "{") { bd[d]++; ap(d, "${"); i++; continue }
+      if (c == "}" && bd[d] > 0) { bd[d]--; ap(d, "}"); continue }
+      if ((c == "$" && LC[i + 1] == "(") || (c == "`" && typ[d] != "`")) {
         if (c == "$") i++
-        d++; q[d] = ""; buf[d] = ""; par[d] = 0; bd[d] = 0; typ[d] = (c == "`" ? "`" : "$"); continue
+        d++; q[d] = ""; U[d] = ++nu; par[d] = 0; bd[d] = 0; typ[d] = (c == "`" ? "`" : "$"); continue
       }
       if (c == "`" && typ[d] == "`" && cq == "") {
-        extra = extra buf[d] "\n"; d--; buf[d] = buf[d] "__AXF_SUB__"; continue
+        pop(); continue
       }
-      if (cq == "\"") { if (c == "\"") q[d] = ""; buf[d] = buf[d] c; continue }
-      if (c == "\047" || c == "\"") { q[d] = c; buf[d] = buf[d] c; continue }
-      if (c == "{" && substr(line, i + 1, 1) == "}") { buf[d] = buf[d] "{}"; i++; continue }
-      if (c == "(") { par[d]++; buf[d] = buf[d] "\n"; continue }
+      if (cq == "\"") { if (c == "\"") q[d] = ""; ap(d, c); continue }
+      if (c == "\047" || c == "\"") { q[d] = c; ap(d, c); continue }
+      if (c == "{" && LC[i + 1] == "}") { ap(d, "{}"); i++; continue }
+      if (c == "(") { par[d]++; ap(d, "\n"); continue }
       if (c == ")") {
-        if (par[d] > 0) { par[d]--; buf[d] = buf[d] "\n"; continue }
-        if (d > 0 && typ[d] == "$") { extra = extra buf[d] "\n"; d--; buf[d] = buf[d] "__AXF_SUB__"; continue }
-        buf[d] = buf[d] "\n"; continue
+        if (par[d] > 0) { par[d]--; ap(d, "\n"); continue }
+        if (d > 0 && typ[d] == "$") { pop(); continue }
+        ap(d, "\n"); continue
       }
-      if (index(";|&{}\r\n", c) > 0) { buf[d] = buf[d] "\n"; continue }
-      buf[d] = buf[d] c
+      if (index(";|&{}\r\n", c) > 0) { ap(d, "\n"); continue }
+      ap(d, c)
     }
     open = 0
     for (k = 0; k <= d; k++) if (q[k] != "") open = 1
     if (d > 0) open = 1
-    while (d > 0) { extra = extra buf[d] "\n"; d-- }
-    print buf[0]; printf "%s", extra
+    while (d > 0) { ap(d, "\n"); EX[++ne] = U[d]; d-- }
+    pu(0); printf "\n"; for (k = 1; k <= ne; k++) pu(EX[k])
     # A quote left open, or a shell, interpreter or wrapper word anywhere
     # (bash <<< "...", sh -c "...", source <(echo ...), ... | sh): the quoted
     # text may run too, so it is also read with every quote dropped and split
@@ -699,6 +799,8 @@ $(printf '%s\n' "$cmd" | LC_ALL=C awk '
     }
   }' | sed -e 's/^[[:space:]]*[!]//')
 EOF
+  # Too many brace lists to expand: nothing above denied, so ask.
+  if [ "$bover" = 1 ]; then printf '%s' "$AXONFLOW_SLOW_RULE"; return 0; fi
   return 1
 }
 
@@ -1196,6 +1298,24 @@ _axonflow_plugin_path_hit_v() {
 }
 _axonflow_plugin_path_hit() { _axonflow_plugin_path_hit_v "$@" || return 1; printf '%s' "$_AXF_HIT"; }
 
+# _axonflow_dir_level_glob <pattern> <hit>: 0 when the pattern is a glob,
+# the hit is one of AxonFlow's directories (not a file), and the pattern names
+# it at its own level (as many "/" in both), not something inside it.
+_axonflow_dir_level_glob() {
+  local p="$1" h="$2" d a b nocase_was=0 rc=1
+  case "$p" in *[*?[]*) ;; *) return 1 ;; esac
+  shopt -q nocasematch && nocase_was=1
+  shopt -s nocasematch
+  for d in "${_AXF_PC_DIRS[@]+"${_AXF_PC_DIRS[@]}"}"; do
+    [[ "$h" == "$d" ]] && { rc=0; break; }
+  done
+  [ "$nocase_was" = 1 ] || shopt -u nocasematch
+  [ "$rc" = 0 ] || return 1
+  _axonflow_split_join_v "$p" / ''; a="$_AXF_SJN"
+  _axonflow_split_join_v "$h" / ''; b="$_AXF_SJN"
+  [ "$a" = "$b" ]
+}
+
 # _axonflow_near_protected <normalized dir>: 0 when the directory is one of
 # the protected locations, inside one, or above one (so a relative word there
 # can reach one), or a .claude directory itself (a project's settings are
@@ -1216,33 +1336,21 @@ _axonflow_near_protected() {
   return "$rc"
 }
 
-# _axonflow_canon_cmd <command>: the command as the shell will read its
-# words, for every text check below: a line continuation joined, $IFS read
-# as a space, $'...' escapes decoded, $"..." read as plain quotes, and every
-# backslash and quote dropped (so --unl''ink, --unl$'\x69'nk,
-# hosted-li\nk.mjs and "--unlink" all read --unlink). Callers lower-case a
-# copy where a name is matched; every match ignores case. Out of scope
-# (README): a name built from a variable or an interpreter.
-_axonflow_canon_cmd() {
-  local c="$1"
-  _axonflow_lit_sub_v "$c" "\\"$'\n' ''; c="$_AXF_LS"
-  _axonflow_lit_sub_v "$c" "\${IFS}" ' '; _axonflow_lit_sub_v "$_AXF_LS" "\$IFS" ' '; c="$_AXF_LS"
-  # $'...' decoded the way bash reads it (\x69, \151, \n): --unl$'\x69'nk
-  # is --unlink.
-  case "$c" in
-    *"\$'"*)
-      c=$(printf '%s' "$c" | LC_ALL=C awk '
+# _axonflow_ansic_decode: stdin to stdout with each $'...' word decoded the
+# way bash reads it (\x69, \151, \u0069, \n ...) and written as '...'.
+_axonflow_ansic_decode() {
+  LC_ALL=C awk '
         function oct(s,  i, v) { v = 0; for (i = 1; i <= length(s); i++) v = v * 8 + substr(s, i, 1); return v }
         function hex(s,  i, v, h) { v = 0; for (i = 1; i <= length(s); i++) { h = index("0123456789abcdef", tolower(substr(s, i, 1))) - 1; v = v * 16 + h }; return v }
         { t = (NR > 1 ? t "\n" : "") $0 }
         END {
-          n = length(t); i = 1
+          n = split(t, TC, ""); i = 1
           while (i <= n) {
-            c = substr(t, i, 1)
-            if (c == "$" && substr(t, i + 1, 1) == "\047") {
+            c = TC[i]
+            if (c == "$" && TC[i + 1] == "\047") {
               i += 2; printf "%s", "\047"
               while (i <= n) {
-                c = substr(t, i, 1)
+                c = TC[i]
                 if (c == "\047") { i++; break }
                 if (c == "\\") {
                   r = substr(t, i + 1, 12)
@@ -1266,7 +1374,25 @@ _axonflow_canon_cmd() {
             }
             printf "%s", c; i++
           }
-        }')
+        }'
+}
+
+# _axonflow_canon_cmd <command>: the command as the shell will read its
+# words, for every text check below: a line continuation joined, $IFS read
+# as a space, $'...' escapes decoded, $"..." read as plain quotes, and every
+# backslash and quote dropped (so --unl''ink, --unl$'\x69'nk,
+# hosted-li\nk.mjs and "--unlink" all read --unlink). Callers lower-case a
+# copy where a name is matched; every match ignores case. Out of scope
+# (README): a name built from a variable or an interpreter.
+_axonflow_canon_cmd() {
+  local c="$1"
+  _axonflow_lit_sub_v "$c" "\\"$'\n' ''; c="$_AXF_LS"
+  _axonflow_lit_sub_v "$c" "\${IFS}" ' '; _axonflow_lit_sub_v "$_AXF_LS" "\$IFS" ' '; c="$_AXF_LS"
+  # $'...' decoded the way bash reads it (\x69, \151, \n): --unl$'\x69'nk
+  # is --unlink.
+  case "$c" in
+    *"\$'"*)
+      c=$(printf '%s' "$c" | _axonflow_ansic_decode)
       ;;
   esac
   # $"..." is "...": with every backslash and quote dropped, only the $ goes.
@@ -1338,7 +1464,7 @@ _axonflow_cmd_writes() {
     [ "${#ws[@]}" -gt 0 ] || continue
     _axonflow_cmdword_index_v "${ws[@]}"; i="$_AXF_CI"
     [ "$i" -lt "${#ws[@]}" ] || continue
-    g=$(printf '%s' "${ws[$i]##*/}" | tr '[:upper:]' '[:lower:]')
+    _axonflow_base_v "${ws[$i]}"; g=$(printf '%s' "$_AXF_BASE" | tr '[:upper:]' '[:lower:]')
     [ "$g" = git ] || continue
     i=$((i + 1))
     while [ "$i" -lt "${#ws[@]}" ]; do
@@ -1465,7 +1591,7 @@ _axonflow_segment_asks() {
   [ "$n" -gt 0 ] || return 1
   i=$(_axonflow_cmdword_index "${ws[@]}")
   [ "$i" -lt "$n" ] || return 1
-  b=$(printf '%s' "${ws[$i]##*/}" | tr '[:upper:]' '[:lower:]')
+  _axonflow_base_v "${ws[$i]}"; b=$(printf '%s' "$_AXF_BASE" | tr '[:upper:]' '[:lower:]')
   case "$b" in
     find)
       if _axonflow_find_reaches_config "$cwd" 0 "${ws[@]:$((i + 1))}"; then
@@ -1559,7 +1685,7 @@ _axonflow_glob_word_hit() {
   set -f
   for w in "${ws[@]+"${ws[@]}"}"; do
     case "$w" in *[*?[]*) ;; *) continue ;; esac
-    b="${w%/}"; b="${b##*/}"; b="${b#*=}"
+    _axonflow_base_v "${w%/}"; b="${_AXF_BASE#*=}"
     [ -n "$b" ] || continue
     for nm in install-linked:install-linked hosted-claude-code.json:hosted-claude-code seatbelt-off:seatbelt-off throttle-until:throttle-until degraded-audit.jsonl:degraded-audit; do
       stem="${nm#*:}"; nm="${nm%%:*}"
@@ -1608,12 +1734,45 @@ axonflow_touches_protected_config() {
   if [ "${#cmd}" -gt "$AXONFLOW_CHECK_MAX_BYTES" ]; then
     printf '%s' "a command too long to check (over $AXONFLOW_CHECK_MAX_BYTES characters)"; return 0
   fi
+  # A here-doc body that nothing runs is data (a file the command writes,
+  # say), not paths: dropped first (_axonflow_drop_data_heredocs).
+  cmd=$(printf '%s\n' "$cmd" | _axonflow_drop_data_heredocs)
   # Every check below reads the canonical command (_axonflow_canon_cmd).
   cmd=$(_axonflow_canon_cmd "$cmd")
+  if _axonflow_brace_over "$cmd"; then
+    printf '%s' "a command with too many brace lists to check (over $AXONFLOW_BRACE_MAX_GROUPS)"; return 0
+  fi
   cmd=$(_axonflow_brace_expand "$cmd")
   low=$(printf '%s' "$cmd" | tr '[:upper:]' '[:lower:]')
   local writes=1 wflag=0
   _axonflow_cmd_writes "$cmd" && { writes=0; wflag=1; }
+  # A command that only lists names or sizes (ls -d, du, stat, and cd) does
+  # not read inside a directory it names by a glob at that directory's own
+  # level: ls -d ~/.config/* and du -sh ~/.cache/* are not asked for
+  # ~/.config/axonflow. A file, or a path inside the directory, still is.
+  local meta=0 mseg ml
+  local -a mw
+  if [ "$writes" = 1 ]; then
+    meta=1
+    while IFS= read -r mseg; do
+      set -f; read -r -a mw <<<"$mseg" || true; set +f
+      [ "${#mw[@]}" -gt 0 ] || continue
+      _axonflow_cmdword_index_v "${mw[@]}"
+      _axonflow_base_v "${mw[$_AXF_CI]:-}"; ml="$_AXF_BASE"
+      case "$ml" in
+        [Cc][Dd]|[Pp][Uu][Ss][Hh][Dd]|[Pp][Ww][Dd]|[Dd][Uu]|[Ss][Tt][Aa][Tt]) ;;
+        [Ll][Ss])
+          # Only ls -d lists a directory's name instead of its contents.
+          ml=0
+          for mseg in "${mw[@]:$((_AXF_CI + 1))}"; do
+            case "$mseg" in --directory|-[A-Za-z]*) case "$mseg" in --directory|-*d*) ml=1 ;; esac ;; esac
+          done
+          [ "$ml" = 1 ] || { meta=0; break; }
+          ;;
+        *) meta=0; break ;;
+      esac
+    done < <(_axonflow_segments "$cmd")
+  fi
   if [ "$writes" = 0 ]; then
     case "$low" in
       *.claude/plugins*|*claude_plugin_root*)
@@ -1742,7 +1901,9 @@ axonflow_touches_protected_config() {
       esac
       _axonflow_norm_path_v "$cand" "$cwd" || continue
       n="$_AXF_NP"
-      if _axonflow_protected_hit_v "$n" "$cwd" "$wflag"; then printf '%s' "$_AXF_HIT"; return 0; fi
+      if _axonflow_protected_hit_v "$n" "$cwd" "$wflag" && ! { [ "$meta" = 1 ] && _axonflow_dir_level_glob "$n" "$_AXF_HIT"; }; then
+        printf '%s' "$_AXF_HIT"; return 0
+      fi
       if [ "$writes" = 0 ] && _axonflow_plugin_path_hit_v "$n"; then printf '%s' "$_AXF_HIT"; return 0; fi
     done
     k=$((k + 1))
@@ -1780,6 +1941,9 @@ AXONFLOW_CHECK_MAX_WORDS=600
 # then returns AXONFLOW_SLOW_RULE, which the hook reads as "ask", not deny.
 AXONFLOW_CHECK_MAX_SECONDS=6
 AXONFLOW_SLOW_RULE=__AXF_SLOW__
+# More brace lists than this in one command are not expanded (each word is
+# read as a glob plus its pieces) and the call is asked.
+AXONFLOW_BRACE_MAX_GROUPS=128
 AXONFLOW_SLOW_REASON="a command too long or complex to check in time"
 _axonflow_install_mark_dirs() {
   local d

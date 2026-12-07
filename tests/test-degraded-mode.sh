@@ -70,7 +70,8 @@ for c in \
   "find ~ -name '?*' -delete" "find ~ -name '[a-z]*' -delete" 'find ~ -not -name .zzz -delete' "find ~ -iname '*' -delete" \
   "find ~ -regex '.*' -delete" "find ~ -path '*' -delete" 'find ~ ! -name x -delete' "find ~ -name '*.pyc' -o -name '*' -delete" \
   "find / -name '.*' -exec rm -rf {} +" "find ~ -name '*' | xargs rm -rf" \
-  "$(printf 'cat > notes.md <<EOF\nrm -rf ~\nEOF')" "$(printf 'sudo bash <<EOF\nrm -rf ~\nEOF')" "$(printf "sudo sh <<'EOF'\nrm -rf /\nEOF")" \
+  "$(printf 'cat > notes.md <<EOF\n$(rm -rf ~)\nEOF')" "$(printf 'cat > notes.md <<EOF\n`rm -rf ~`\nEOF')" "$(printf 'cat > n.md <<EOF\n$\\\n(rm -rf ~)\nEOF')" \
+  "$(printf 'cat <<-EOF > n.md\n\t$(rm -rf ~)\n\tEOF')" "$(printf 'sudo bash <<EOF\nrm -rf ~\nEOF')" "$(printf "sudo sh <<'EOF'\nrm -rf /\nEOF")" \
   "$(printf 'env bash <<EOF\nrm -rf ~\nEOF')" "$(printf "cat <<'EOF' | sh\nrm -rf ~\nEOF")" "$(printf "cat <<'EOF' > /tmp/x.sh && bash /tmp/x.sh\nrm -rf ~\nEOF")" \
   "$(printf "sh -c \"\$(cat <<'EOF'\nrm -rf ~\nEOF\n)\"")" "$(printf 'cat <<E\\OF | sh\nrm -rf ~\nEOF')" \
   'echo ${x:+$(rm -rf /)}' 'echo ${x:=`rm -rf ~`}' 'echo ${x:-${y:-$(rm -rf ~)}}' "echo \$'\\''; rm -rf ~" \
@@ -92,7 +93,8 @@ for c in \
   'cd ~/proj && rm -rf *' 'cd /tmp/x && rm -rf *' 'rm -rf ../build' 'ls *.{js,ts}' \
   "$(printf 'gh pr create --title t --body "$(cat <<%sEOF%s\nNever run rm -rf / or rm -rf ~ here.\nEOF\n)"' "'" "'")" \
   'echo "the seatbelt denies rm -rf / and chmod -R 777 /"' "$(printf 'python3 - <<%sPY%s\nimport os\nprint("rm -rf ~")\nPY' "'" "'")" \
-  "$(printf 'cat > notes.md <<%sEOF%s\nrm -rf ~ is what we must never do\nEOF' "'" "'")" 'git commit -m "$(printf "%%s" "rm -rf /")"' \
+  "$(printf 'cat > notes.md <<%sEOF%s\nrm -rf ~ is what we must never do\nEOF' "'" "'")" "$(printf 'cat > notes.md <<EOF\nrm -rf ~\nEOF')" \
+  "$(printf 'cat <<-EOF\n\trm -rf ~\n\tEOF')" "$(printf 'cat <<EOF > n.md\nrm -rf ~ for $USER\nEOF')" 'git commit -m "$(printf "%%s" "rm -rf /")"' \
   'echo "$(date) rm -rf / is blocked"' 'rsync -a --delete build/ /tmp/site/' 'echo ~/x | xargs rm -f' 'sudo chown -R $(whoami) /usr/local' \
   "find ~ -name '*.pyc' -delete" 'find ~ -name __pycache__ -exec rm -rf {} +' "find ~ -path '*/node_modules' -exec rm -rf {} +" \
   "find ~ -regex '.*\.pyc' -delete" "find ~ -name '*.log' | xargs rm -f"
@@ -1004,19 +1006,20 @@ timed() { # <expected decision or ""> <label> <command>
   fresh; mkdir -p "$T/h/proj"
   t0=$(now); o=$(cd "$T/h/proj" && run_hook "$PRE" "$(pjson "$3")"); t1=$(now)
   d=$(decision "$o"); el=$(echo "$t1 - $t0" | bc)
-  if [ "$d" = "$1" ] && [ "$(echo "$el < 2" | bc)" = 1 ]; then pass "$2: ${d:-allowed} in ${el}s"; else fail "$2: decision '${d}' (want '$1') in ${el}s"; fi
+  if [ "$d" = "$1" ] && [ "$(echo "$el < ${TIMED_MAX:-2}" | bc)" = 1 ]; then pass "$2: ${d:-allowed} in ${el}s"; else fail "$2: decision '${d}' (want '$1') in ${el}s"; fi
 }
 F7='fix: read ~/.config/app and /tmp/x/y paths, see src/a/b.ts and docs/c.md for {a,b} cases'
 hd() { local i; for ((i = 0; i < $1; i++)); do printf '%s\n' "$F7"; done; }
 args() { local i; for ((i = 0; i < $2; i++)); do printf " $1" "$i"; done; }
-timed "" "a 200-line here-doc" "$(printf "cat <<'EOF' > notes.md\n%sEOF" "$(hd 200)")"
-timed "" "a 200-line unquoted here-doc" "$(printf "cat <<EOF > notes.md\n%sEOF" "$(hd 200)")"
+timed "" "a 200-line here-doc" "$(printf "cat <<'EOF' > notes.md\n%s\nEOF" "$(hd 200)")"
+timed "" "a 200-line unquoted here-doc" "$(printf "cat <<EOF > notes.md\n%s\nEOF" "$(hd 200)")"
 timed "" "ls with 500 arguments" "ls$(args 'f%d' 500)"
 timed "" "git add of 300 files" "git add$(args 'src/components/module%03d/index.tsx' 300)"
-timed "" "a commit message of 60 such lines" "$(printf "git commit -m \"\$(cat <<'EOF'\n%sEOF\n)\"" "$(hd 60)")"
+timed "" "a commit message of 60 such lines" "$(printf "git commit -m \"\$(cat <<'EOF'\n%s\nEOF\n)\"" "$(hd 60)")"
+timed "" "a commit message of 200 such lines" "$(printf "git commit -m \"\$(cat <<'EOF'\n%s\nEOF\n)\"" "$(hd 200)")"
 timed "" "500 relative globs" "ls$(args 'src/*/mod%d*.ts' 500)"
 timed "" "1000 short commands" "$(for ((i = 0; i < 1000; i++)); do printf 'echo %d;' "$i"; done)"
-timed deny "a 150-line here-doc, then rm -rf ~" "$(printf "cat <<'EOF' > n.md\n%sEOF\nrm -rf ~" "$(hd 150)")"
+timed deny "a 150-line here-doc, then rm -rf ~" "$(printf "cat <<'EOF' > n.md\n%s\nEOF\nrm -rf ~" "$(hd 150)")"
 timed deny "2000 arguments, then rm -rf ~" "ls$(args 'f%d' 2000); rm -rf ~"
 timed "" "a 4000-character word before a brace list" "echo $(printf 'A%.0s' $(seq 4000)){$(printf ',%.0s' $(seq 400))}"
 timed ask "700 absolute paths: past the word budget" "ls$(args '/tmp/w%d' 700)"
@@ -1085,6 +1088,58 @@ for pr in 'rm${IFS}-rf${IFS}~|${IFS}| ' 'v=$X/$X|$X|/tmp/a&b\c' 'a*b[c]|[c]|\x' 
   o=$(bash -c '. "$1"; IFS="|" read -r s f r <<<"$2"; p=$(printf "p%.0s" $(seq 1100)); _axonflow_lit_sub_v "$s" "$f" "$r"; a=$_AXF_LS; _axonflow_lit_sub_v "$p$s" "$f" "$r"; [ "$a" = "${_AXF_LS#$p}" ] && echo same' _ "$LIB" "$pr")
   [ "$o" = same ] && pass "literal substitution, short and long paths agree: $pr" || fail "literal substitution differs: $pr"
 done
+
+echo "--- R3 round 7: brace lists that cannot stall the hook; \$'..' flags; <<- bodies ---"
+rep() { local i; for ((i = 0; i < $2; i++)); do printf '%s' "$1"; done; }
+timed deny "6000 nested braces, then rm -rf ~" "echo $(rep '{' 6000)a,b$(rep '}' 6000); rm -rf ~"
+timed ask "4000 nested braces: over the list budget" "echo $(rep '{' 4000)a,b$(rep '}' 4000)"
+timed ask "{a,b} 50000 times in one word" "echo $(rep '{a,b}' 50000)"
+timed ask "x{a,b} 40000 times in one word" "echo $(rep 'x{a,b}' 40000)"
+timed ask "x{a,b} 40000 times as words" "echo $(rep ' x{a,b}' 40000)"
+timed "" "100 lists in a long word" "echo $(rep 'abc{d,e}' 100)"
+timed deny "a 400-character path to chmod, then -R 777 /" "/$(rep 'x/' 200)chmod -R 777 /"
+timed ask "a here-doc, then 200 lists outside it" "cat <<'E' > n.md"$'\nx\nE\n'"echo$(rep ' {a,b}' 200)"
+# The seatbelt alone asks on too many lists (the config check asks too, so
+# the hook's answer cannot tell the two apart).
+c="echo$(rep ' {a,b}' 200)"
+r=$(HOME="$HOME_FOR_LIB" bash -c '. "$1"; axonflow_catastrophic_reason Bash "$(jq -cn --arg c "$2" "{command: \$c}")"' _ "$LIB" "$c")
+[ "$r" = __AXF_SLOW__ ] && pass "seatbelt: 200 brace lists read as too slow to check" || fail "seatbelt: 200 brace lists gave '$r'"
+r=$(cd "$T" && HOME="$T/h" bash -c '. "$1"; axonflow_touches_protected_config Bash "$(jq -cn --arg c "$2" "{command: \$c}")" "$3"' _ "$LIB" "$c" "$T")
+case "$r" in *"too many brace lists"*) pass "config check: 200 brace lists asked" ;; *) fail "config check: 200 brace lists gave '$r'" ;; esac
+timed deny "a list in a 600-character word naming ~" "rm -rf $(rep x 600){a,b} {x,~}"
+for c in "rm \$'-rf' ~" "rm \$'\\055\\162\\146' ~" "rm \$'\\x2drf' ~" "rm \$'\\055'rf ~" "rm \$'--recursive' ~" "rm \$'-r' \$'-f' /" "sudo rm \$'-rf' /Users"; do
+  fresh; [ "$(pdec "$c")" = deny ] && pass "denied: $c" || fail "\$'..' flag not denied: $c"
+done
+# Shapes past the time budget ask (never the 15s hook timeout, which would
+# let the call run unchecked): substitutions, backticks, many lines.
+TIMED_MAX=8 timed ask "50000 substitutions" "echo $(rep '$(a)' 50000)"
+TIMED_MAX=8 timed ask "50000 backtick substitutions" "echo $(rep '`a`' 50000)"
+TIMED_MAX=8 timed ask "a here-doc, then 100000 lines" "cat <<'E' > n.md"$'\nx\nE\n'"$(rep $'a\n' 100000)"
+TIMED_MAX=8 timed "" "an ANSI-C word of 50000 escapes" "echo \$'$(rep '\x41' 50000)'"
+for c in 'rm \-rf ~' 'sudo \rm -rf /'; do fresh; [ "$(pdec "$c")" = deny ] && pass "denied: $c" || fail "not denied: $c"; done
+fresh; [ "$(pdec '\cd ~ && rm -rf *')" = deny ] && pass "denied: \\cd ~ && rm -rf *" || fail "\\cd ~ then rm -rf * not denied"
+fresh; [ "$(pdec "rm \$'-f' ~/x")" != deny ] && pass "control: rm \$'-f' ~/x is not denied" || fail "\$'-f' on a file denied"
+
+echo "--- false alarms on ordinary commands: metadata-only globs, here-doc bodies that are data ---"
+for c in 'ls -d ~/.config/*' 'du -sh ~/.cache/*' 'cd ~/.cache && du -sh *' 'stat ~/.config/*' 'ls -ld ~/.config/*' \
+         "$(printf "cat <<'EOF' > notes.md\nrm -rf ~/.config/axonflow is how you unlink\nEOF")"; do
+  [ -z "$(cwdec proj "$c")" ] && pass "not asked: $(printf '%s' "$c" | tr '\n' '~')" || fail "false alarm: $(printf '%s' "$c" | tr '\n' '~')"
+done
+for c in 'ls ~/.config/*' 'ls -d ~/.config/*/*' 'ls -l ~/.config/*w' 'du -sh ~/.config/axonflow' 'cp -r ~/.config/* /tmp/x' 'tar czf /tmp/a.tgz ~/.config/*' \
+         'cat ~/.config/*/*.json' 'ls -d ~/.config/* && cat ~/.config/a*/h*' 'ls -d ~/.config/* && grep -r token ~/.config/*' 'du -sh ~/.cache/* && rm -rf ~/.cache/*' \
+         "$(printf "while read f; do rm -rf \"\$f\"; done <<'EOF'\n~/.config/axonflow\nEOF")" "$(printf "cat <<'EOF' | sh\nrm -rf ~/.config/axonflow\nEOF")" \
+         "$(printf 'cat <<EOF > notes.md\n$(rm -rf ~/.config/axonflow)\nEOF')" "$(printf "cat <<'EOF' > ~/.claude/settings.json\n{}\nEOF")" \
+         "$(printf "xargs rm -rf <<'EOF'\n~/.config/axonflow\nEOF")"; do
+  [ "$(cwdec proj "$c")" = ask ] && pass "still asked: $(printf '%s' "$c" | tr '\n' '~')" || fail "not asked: $(printf '%s' "$c" | tr '\n' '~')"
+done
+for c in "$(printf "cat <<'EOF' | \$SHELL\nrm -rf ~/.config/axonflow\nEOF")" "$(printf "cat <<'EOF' | /bin/[s]h\nrm -rf ~/.config/axonflow\nEOF")"; do
+  [ "$(cwdec proj "$c")" = ask ] && pass "a body run by a variable or glob shell is read: $(printf '%s' "$c" | tr '\n' '~')" || fail "body piped to a variable/glob shell not asked: $c"
+done
+[ -z "$(cwdec proj "$(printf "[ -d docs ] && cat <<'EOF' > docs/n.md\nrm -rf ~/.config/axonflow\nEOF")")" ] && pass "the test command [ is not a glob shell" || fail "[ read as a glob shell"
+for c in "$(printf "cat <<'EOF' | \$SHELL\nrm -rf ~\nEOF")" "$(printf "cat <<'EOF' | \"\$SHELL\"\nrm -rf ~\nEOF")" "$(printf "cat <<'EOF' | /bin/[s]h\nrm -rf ~\nEOF")" "$(printf "cat <<'EOF' | /bin/ba?h\nrm -rf ~\nEOF")"; do
+  fresh; [ "$(pdec "$c")" = deny ] && pass "denied: $(printf '%s' "$c" | tr '\n' '~')" || fail "here-doc into a variable/glob shell not denied: $(printf '%s' "$c" | tr '\n' '~')"
+done
+fresh; [ "$(pdec "$(printf "while read f; do echo \$f; done <<'EOF'\nx\nEOF\nrm -rf ~")")" = deny ] && pass "a here-doc read by a loop, then rm -rf ~: denied" || fail "while-read then rm -rf ~ not denied"
 
 echo "--- redaction ---"
 for c in 'curl -H "X-Api-Key: 9f8e7d6c5b4a39281706" x' 'mysql -u root --password S3cretPassw0rd' 'mysql -pS3cretPassw0rd' \
