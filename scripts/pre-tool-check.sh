@@ -100,7 +100,7 @@ axonflow_require $AXONFLOW_DEGRADED_FUNCTIONS || _axf_load_fail "scripts/lib/deg
       axonflow_pre_answer deny "$(axonflow_project_env_reason "$ENV_OVERRIDE")"
     else
       printf '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"%s"}}\n' \
-        "$(axonflow_project_env_reason "$ENV_OVERRIDE" | tr -cd 'A-Za-z0-9 ._/~$*:()-,')"
+        "$(axonflow_project_env_reason "$ENV_OVERRIDE" | tr -cd 'A-Za-z0-9 ._/~$*+:(),-')"
     fi
     exit 0
   fi
@@ -159,7 +159,7 @@ axonflow_require $AXONFLOW_DEGRADED_FUNCTIONS || _axf_load_fail "scripts/lib/deg
     [ "$NOJQ_RULE" = "$AXONFLOW_SLOW_RULE" ] && NOJQ_RULE="$AXONFLOW_SLOW_REASON"
     # Without jq the seatbelt still runs: a sed read of the command.
     printf '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"%s"}}\n' \
-      "$(axonflow_seatbelt_reason "$NOJQ_RULE" | tr -cd 'A-Za-z0-9 ._/~$*:()-,')"
+      "$(axonflow_seatbelt_reason "$NOJQ_RULE" | tr -cd 'A-Za-z0-9 ._/~$*+:(),-')"
     exit 0
   fi
 }
@@ -214,11 +214,30 @@ case "${AXONFLOW_ENDPOINT:-}" in
     ;;
 esac
 
-# Preserve the existing self-hosted fail behavior when dependencies are absent.
+# Self-hosted without jq or curl: the hook cannot send the call to the agent.
+# The call runs (the seatbelt above, and with jq the config check, have
+# already answered), with a warning once per session and a short reminder
+# every Nth call: never silently.
 if ! command -v jq &>/dev/null; then
+  # Any id (axonflow_degraded_notice_due keeps only its safe characters), so
+  # an id with "." or ":" is not mistaken for "no session".
+  _AXF_SID=$(printf '%s' "$INPUT" | sed -n 's/.*"session_id"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -1)
+  case "$(axonflow_degraded_notice_due missing_dependency "$_AXF_SID")" in
+    full) _AXF_MSG=$(axonflow_nodeps_message jq) ;;
+    short) _AXF_MSG=$(axonflow_nodeps_reminder jq) ;;
+    *) _AXF_MSG="" ;;
+  esac
+  _AXF_MSG=$(printf '%s' "$_AXF_MSG" | tr -cd 'A-Za-z0-9 ._/~$*+:(),-')
+  [ -z "$_AXF_MSG" ] || printf '{"systemMessage":"%s"}\n' "$_AXF_MSG"
   exit 0
 fi
 if ! command -v curl &>/dev/null; then
+  # Inline: axonflow_pre_degrade is defined further down.
+  axonflow_degraded_log missing_dependency "self-hosted: curl is not installed" "${TOOL_NAME:-}" "${HOOK_STATEMENT:-}" "${HOOK_SESSION_ID:-}" "${HOOK_CWD:-}"
+  case "$(axonflow_degraded_notice_due missing_dependency "${HOOK_SESSION_ID:-}")" in
+    full) axonflow_system_message "$(axonflow_nodeps_message curl)" ;;
+    short) axonflow_system_message "$(axonflow_nodeps_reminder curl)" ;;
+  esac
   exit 0
 fi
 
