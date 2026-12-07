@@ -2,27 +2,41 @@
 
 ## [Unreleased]
 
-The plugin no longer bricks a Claude Code session. Unlinked, or over a Hosted limit, governance degrades with a clear warning instead of denying every tool call; a local seatbelt keeps blocking catastrophic commands; and a session can always turn the plugin off from inside.
+## [1.16.0] - 2026-12-07
+
+The plugin no longer bricks a Claude Code session. When it cannot govern a tool call for a reason you can fix (unlinked, over a Hosted limit, no active plan), the call runs with a clear warning instead of being denied. A local seatbelt keeps blocking catastrophic commands in every mode, writes to AxonFlow's own config are asked, and a session can always turn the plugin off from inside. After linking a Hosted install, the MCP connection needs no manual step.
 
 ### Changed
 
-- **Unlinked Hosted installs run tool calls instead of denying them.** The warning gives the exact link command (`node "<plugin dir>/scripts/hosted-link.mjs"`). It shows once per session, then a short reminder every 20th call (`AXONFLOW_DEGRADED_REMINDER_EVERY`).
-- **Over a Hosted limit, tool calls run degraded instead of being denied.** The warning names the limit and when it resets, with no tier wording (paid tenants hit these limits too). Any HTTP 429 now counts as a limit, including the Hosted monthly allowance (JSON-RPC `-32043`, limit named only in `X-Axonflow-Tier-Limit`), which the plugin did not recognise before. A per-minute limit backs off for seconds. A daily or monthly back-off is re-checked every 300 s. A feature or object-count stamp (active policies, HITL approvals) no longer gates tool calls at all.
-- **The post hook no longer tells Claude to discard output over a limit**; while the back-off holds it sends nothing, so nothing more is metered.
-- **Every fail-closed deny now names the in-session recovery command**, `claude plugin disable axonflow@<marketplace>`.
+- **Unlinked Hosted installs run tool calls instead of denying them.** The warning gives the exact link command (`node "<plugin dir>/scripts/hosted-link.mjs"`). It shows once per session, then a short reminder every 20th call (`AXONFLOW_DEGRADED_REMINDER_EVERY`). An install that has been linked is different: a credential that later goes missing, expires, is rejected or becomes unreadable denies every tool call until you re-link, so an agent cannot switch governance off by moving the credential file. `hosted-link.mjs --unlink`, run by you, returns the install to the unlinked behaviour.
+- **Over a Hosted limit, tool calls run degraded instead of being denied.** The warning names the limit and when it resets. Any HTTP 429 now counts as a limit, including the Hosted monthly allowance (JSON-RPC `-32043`), which the plugin did not recognise before. A feature or object-count limit (active policies, HITL approvals) denies only the call it applies to, and no longer holds back later calls. A self-hosted or Enterprise agent keeps its deny over any limit.
+- **No active Hosted plan (HTTP 402)** runs the call with a warning that names the Hosted Portal.
+- **A self-hosted agent that rejects the plugin's credential (HTTP 401)** runs calls with a warning to fix `AXONFLOW_AUTH`, for at most 5 minutes before the agent is asked again.
+- **Self-hosted without `jq` or `curl` no longer allows silently:** the local safety floor (the seatbelt) still applies. A visible warning lands in the next release.
+- **The post hook no longer tells Claude to discard output over a limit.**
+- **Every fail-closed deny names the in-session recovery command**, `claude plugin disable axonflow@<marketplace>`.
+- **The MCP connection uses the linked Hosted credential with no manual step.** `.mcp.json` now defaults to `https://try.getaxonflow.com`, the same target the hooks use, and its headers helper loads the linked credential only when the file is `0600`, was linked through the Portal, names that same endpoint and has not expired. For any other endpoint, `scripts/hosted-env.sh` still exports the endpoint and credential together.
+- **The "Connected to AxonFlow" line prints once a day** for each endpoint and mode, and again when either changes. `AXONFLOW_VERBOSE=1` prints it on every call.
 
 ### Added
 
-- **A local seatbelt** (`scripts/lib/degraded-mode.sh`) denies, in every mode and before any network call, a recursive `rm`/`chmod`/`chown` of `/`, the home directory, `/Users` or a system directory; disk and filesystem formats; raw writes to disk devices; and fork bombs. It looks through `sudo`, `env`, `xargs`, `bash -c` and `eval`, and through `;`, `&&`, `|` and command substitution.
-- **A local log of ungoverned calls**, `~/.config/axonflow/degraded-audit.jsonl` (`0600`, append-only): the time, client, kind (`unlinked`, `limit`, `seatbelt`, `host_management`), tool, session, working directory, and the SHA-256 and first 500 characters of the statement.
-- **A SessionStart hook** (`scripts/session-start.sh`) that shows the unlinked or over-limit warning when a session starts, with no network call.
-- **In-session recovery.** `claude plugin|plugins|mcp ...`, as one command with no separators, is never denied or checked (each one is logged locally). Both hooks read Claude Code's `enabledPlugins` setting, local, then project, then user scope, and stand down as soon as the plugin is disabled, even in a session that loaded them before the disable.
+- **A local seatbelt** (`scripts/lib/degraded-mode.sh`) denies, in every mode and before any network call, a recursive `rm`, `chmod` or `chown` of `/`, the home directory, `/Users` or a system directory; a broad `find -delete` there; disk and filesystem formats; raw writes to disk devices; and fork bombs. It reads the command the way the shell will: through wrappers (`sudo`, `env`, `xargs`, `bash -c`, `eval`, `busybox`, ...), separators and substitutions, brace lists, `$'...'` escapes and line continuations. Here-document bodies are ignored only when nothing can run them. To run such a command yourself, create `~/.config/axonflow/seatbelt-off` in a terminal.
+- **Writes to AxonFlow's and Claude Code's own config are asked:** Claude Code's settings, `~/.config/axonflow`, `~/.cache/axonflow`, the plugin's own files, and the directories above them, with globs, brace lists and escapes read as the shell reads them. Reading or listing them is not asked.
+- **Both checks answer inside a time budget**, so the hook always answers inside Claude Code's 15-second limit. A command too large or too slow to read is asked, never allowed.
+- **A repository cannot redirect governance.** A project or local settings file whose `env` sets `AXONFLOW_*`, `HOME`, the XDG directories or curl's proxy and certificate variables denies every tool call, unless your user settings carry the same value.
+- **Hardened hook environment:** the hooks run with a fixed `PATH`, `curl -q`, and POSIX mode off, and deny if a library did not load whole.
+- **A local log of ungoverned calls**, `~/.config/axonflow/degraded-audit.jsonl` (`0600`, append-only, redacted, rotated at 5 MB).
+- **A SessionStart hook** (`scripts/session-start.sh`) shows the unlinked or over-limit warning when a session starts, with no network call.
+- **In-session recovery.** `claude plugin|plugins|mcp ...`, as one command with no separators, is never denied or checked. Both hooks read Claude Code's `enabledPlugins` setting and stand down as soon as the plugin is disabled.
+
+### Docs
+
+- The README leads with the hosted connector (Add to Claude, Add to Cursor), gives the terminal install (`claude plugin install axonflow@axonflow`) and the update path for a stale install, and documents the degraded behaviour, the seatbelt and the config check.
 
 ### Tests
 
-- New `tests/test-degraded-mode.sh` (108 checks). It covers seatbelt positives and false-positive controls, which are classified only and never executed; the unlinked warning cadence and the local log; SessionStart; the escape hatch and its non-escapes; and the settings-based disable with scope precedence.
-- `tests/test-hooks.sh` adds mock legs for the Hosted monthly 429, a per-minute 429 and a plain 429, plus the re-probe of a day-long stamp and a 7-day HITL stamp that gates nothing. The existing limit legs now assert degrade, not deny.
-- `runtime-e2e/free-tier-cap-deny/` asserts the degraded posture against a live stack.
+- New `tests/test-degraded-mode.sh` (822 checks): seatbelt positives and false-positive controls (classified only, never executed), the config check, time budgets, the unlinked warning cadence and the local log, SessionStart, the escape hatch, and the settings-based disable.
+- `tests/test-hooks.sh` adds mock legs for the Hosted monthly 429, a per-minute 429 and a plain 429. `tests/test-hosted-link.sh` pins the MCP credential boundary for both headers helpers. `tests/mode-clarity.sh` checks the canary cadence.
 
 ## [1.15.0] - 2026-12-01
 
