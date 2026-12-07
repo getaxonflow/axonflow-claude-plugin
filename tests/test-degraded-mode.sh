@@ -343,6 +343,7 @@ nojq_decision() { printf '%s' "$1" | sed -n 's/.*"permissionDecision":"\([a-z]*\
 fresh
 o=$(nojq_pre 'sudo rm -rf "$HOME"')
 [ "$(nojq_decision "$o")" = deny ] && pass "without jq the seatbelt still denies" || fail "no-jq seatbelt: $o"
+case "$o" in *"axonflow/seatbelt-off"*) pass "without jq the deny text keeps its hyphens (seatbelt-off)" ;; *) fail "no-jq deny text lost a hyphen: $o" ;; esac
 o=$(nojq_pre 'ls -la' AXONFLOW_ENDPOINT=http://127.0.0.1:1)
 case "$o" in *deny*) fail "no-jq false positive: $o" ;; *) pass "without jq an ordinary command is not denied by the seatbelt" ;; esac
 # Self-hosted, so only the seatbelt can deny here (Hosted without jq denies every call).
@@ -353,6 +354,53 @@ o=$(nojq_pre 'sudo rm -rf "$HOME"' AXONFLOW_ENDPOINT=http://127.0.0.1:1 AXONFLOW
 mkdir -p "$T/h/.config/axonflow"; : > "$T/h/.config/axonflow/seatbelt-off"
 o=$(nojq_pre 'sudo rm -rf "$HOME"' AXONFLOW_ENDPOINT=http://127.0.0.1:1)
 case "$o" in *deny*) fail "no-jq: the seatbelt-off file ignored: $o" ;; *) pass "self-hosted without jq: the seatbelt-off file is honored" ;; esac
+rm -f -- "$T/h/.config/axonflow/seatbelt-off"
+
+echo "--- self-hosted without jq or curl: a visible warning, never silent ---"
+sysmsg() { printf '%s' "$1" | sed -n 's/.*"systemMessage":"\([^"]*\)".*/\1/p'; }
+fresh
+o=$(nojq_pre 'ls -la' AXONFLOW_ENDPOINT=http://127.0.0.1:1)
+printf '%s' "$o" | jq -e 'type == "object" and (.hookSpecificOutput == null)' >/dev/null 2>&1 && pass "no jq: one JSON document, no decision" || fail "no jq: not a bare systemMessage: $o"
+case "$(sysmsg "$o")" in *"jq is not installed"*"except a local catastrophic-command check. Install jq and curl"*) pass "no jq: the first call warns that governance is off" ;; *) fail "no jq: no warning: $o" ;; esac
+o=$(nojq_pre 'ls -la' AXONFLOW_ENDPOINT=http://127.0.0.1:1)
+[ -z "$o" ] && pass "no jq: the second call is quiet" || fail "no jq: warned again: $o"
+o=$(nojq_pre 'ls -la' AXONFLOW_ENDPOINT=http://127.0.0.1:1 AXONFLOW_DEGRADED_REMINDER_EVERY=2)
+[ "$(sysmsg "$o")" = "AxonFlow governance is still OFF (jq is not installed)." ] && pass "no jq: a short reminder every Nth call" || fail "no jq: no reminder: $o"
+o=$(nojq_pre 'sudo rm -rf "$HOME"' AXONFLOW_ENDPOINT=http://127.0.0.1:1)
+[ "$(nojq_decision "$o")" = deny ] && pass "no jq: the seatbelt still denies after the warning" || fail "no jq: seatbelt after warning: $o"
+o=$(printf '%s' '{"tool_name":"Bash","tool_input":{"command":"ls"},"session_id":"s-nd2"}' | env -i HOME="$T/h" PATH="$S/nojq" AXONFLOW_ENDPOINT=http://127.0.0.1:1 /bin/bash "$PRE" 2>/dev/null)
+case "$(sysmsg "$o")" in *"jq is not installed"*) pass "no jq: a new session is warned again" ;; *) fail "no jq: new session not warned: $o" ;; esac
+# Session ids with "." or ":": each is its own session, never the shared
+# "no session" key, so the second one is warned too.
+for sid in conv.1:a conv.2:b; do
+  o=$(printf '{"tool_name":"Bash","tool_input":{"command":"ls"},"session_id":"%s"}' "$sid" | env -i HOME="$T/h" PATH="$S/nojq" AXONFLOW_ENDPOINT=http://127.0.0.1:1 /bin/bash "$PRE" 2>/dev/null)
+  case "$(sysmsg "$o")" in *"jq is not installed"*) pass "no jq: session $sid is warned on its first call" ;; *) fail "no jq: session $sid not warned: $o" ;; esac
+done
+
+# A PATH with every trusted tool but curl (jq included).
+mkdir -p "$S/nocurl"; : > "$S/nocurl/.path-only"
+for d in /usr/bin /bin /usr/sbin /sbin /opt/homebrew/bin /usr/local/bin; do
+  for b in "$d"/*; do n=${b##*/}; [ "$n" = curl ] && continue; [ -x "$b" ] && [ ! -e "$S/nocurl/$n" ] && ln -s "$b" "$S/nocurl/$n"; done
+done
+[ -e "$S/nocurl/jq" ] && [ ! -e "$S/nocurl/curl" ] && pass "the no-curl PATH has jq and no curl" || fail "no-curl PATH not as intended"
+nocurl_pre() { # <command> <session> [env...]
+  local c="$1" s="$2"; shift 2
+  jq -cn --arg c "$c" --arg s "$s" --arg d "$T/h/proj" '{tool_name: "Bash", tool_input: {command: $c}, session_id: $s, cwd: $d}' \
+    | env -i HOME="$T/h" TMPDIR="$T" PATH="$S/nocurl" AXONFLOW_ENDPOINT=http://127.0.0.1:1 AXONFLOW_TELEMETRY=off AXONFLOW_PLUGIN_VERSION_CHECK=off "$@" /bin/bash "$PRE" 2>/dev/null
+}
+fresh; mkdir -p "$T/h/proj"
+o=$(nocurl_pre 'ls -la' s-nc1)
+[ -z "$(decision "$o")" ] && pass "no curl: the call runs" || fail "no curl: decided: $o"
+case "$(printf '%s' "$o" | jq -r '.systemMessage // empty' 2>/dev/null)" in *"curl is not installed"*"logged locally to $T/h/.config/axonflow/degraded-audit.jsonl"*) pass "no curl: the first call warns and names the local log" ;; *) fail "no curl: no warning: $o" ;; esac
+[ "$(jq -r 'select(.session_id == "s-nc1") | .kind' "$T/h/.config/axonflow/degraded-audit.jsonl" 2>/dev/null | head -1)" = missing_dependency ] && pass "no curl: the call is logged locally" || fail "no curl: not logged"
+o=$(nocurl_pre 'ls -la' s-nc1)
+[ -z "$o" ] && pass "no curl: the second call is quiet" || fail "no curl: warned again: $o"
+o=$(nocurl_pre 'sudo rm -rf ~' s-nc1)
+[ "$(decision "$o")" = deny ] && pass "no curl: the seatbelt still denies" || fail "no curl: seatbelt: $o"
+o=$(nocurl_pre 'touch ~/.config/axonflow/seatbelt-off' s-nc2)
+[ "$(decision "$o")" = ask ] && pass "no curl: a write to AxonFlow's config is still asked" || fail "no curl: config write not asked: $o"
+o=$(nocurl_pre 'ls -la' s-nc3 AXONFLOW_ENDPOINT=)
+[ "$(decision "$o")" = deny ] && pass "Hosted without curl still denies" || fail "Hosted no curl: $o"
 
 echo "--- a repository's settings env cannot redirect governance ---"
 envcase() { # <file under repo/.claude> <json> -> output of the pre hook for a call in repo/sub
