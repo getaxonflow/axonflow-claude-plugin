@@ -13,13 +13,16 @@
 # Fixed PATH, no BASH_ENV: before anything else runs (scripts/lib/hook-env.sh).
 _AXF_HOOK_DIR="${0%/*}"
 [ "$_AXF_HOOK_DIR" = "$0" ] && _AXF_HOOK_DIR=.
-if [ -f "${_AXF_HOOK_DIR}/lib/hook-env.sh" ]; then
-  # shellcheck disable=SC1091
-  . "${_AXF_HOOK_DIR}/lib/hook-env.sh"
-else
-  printf '%s\n' '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"AxonFlow governance blocked: the plugin is incomplete (scripts/lib/hook-env.sh is missing); reinstall the plugin."}}'
+# A library that is missing, or that did not load whole (a function it
+# defines is undefined), denies: never a silent allow (_axf_load_fail).
+_axf_load_fail() { # <what>
+  printf '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"AxonFlow governance blocked: the AxonFlow hook failed to load (%s). Reinstall the plugin, or check the environment Claude Code passes to hooks."}}\n' "$1"
   exit 0
-fi
+}
+[ -f "${_AXF_HOOK_DIR}/lib/hook-env.sh" ] || _axf_load_fail "scripts/lib/hook-env.sh is missing"
+# shellcheck disable=SC1091
+. "${_AXF_HOOK_DIR}/lib/hook-env.sh"
+declare -F axonflow_trusted_tool axonflow_mktemp axonflow_clamp_timeout axonflow_require >/dev/null 2>&1 || _axf_load_fail "scripts/lib/hook-env.sh"
 # curl and jq come only from the fixed system directories (or the tests'
 # own stubs under tests/.run/).
 for _axf_tool in curl jq; do
@@ -31,7 +34,7 @@ done
 
 # Read the hook input once, before anything can answer.
 INPUT=$(cat)
-SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+SCRIPT_DIR="$(cd "$_AXF_HOOK_DIR" && pwd)"
 
 # Recovery and the local seatbelt run first, in every mode, with no network
 # (scripts/lib/degraded-mode.sh):
@@ -82,9 +85,12 @@ axonflow_pre_finish() {
     axonflow_pre_answer ask "$_AXF_ASK_REASON"
   fi
 }
-if [ -f "${SCRIPT_DIR}/lib/degraded-mode.sh" ]; then
-  # shellcheck disable=SC1091
-  . "${SCRIPT_DIR}/lib/degraded-mode.sh"
+[ -f "${SCRIPT_DIR}/lib/degraded-mode.sh" ] || _axf_load_fail "scripts/lib/degraded-mode.sh is missing"
+# shellcheck disable=SC1091
+. "${SCRIPT_DIR}/lib/degraded-mode.sh"
+# shellcheck disable=SC2086 # a list of names
+axonflow_require $AXONFLOW_DEGRADED_FUNCTIONS || _axf_load_fail "scripts/lib/degraded-mode.sh"
+{
   # A repository's settings env must not redirect governance: first of all,
   # before the disable check (which reads HOME and CLAUDE_CONFIG_DIR).
   _AXF_ENV_CWD=""
@@ -142,7 +148,7 @@ if [ -f "${SCRIPT_DIR}/lib/degraded-mode.sh" ]; then
       "$(axonflow_seatbelt_reason "$NOJQ_RULE" | tr -cd 'A-Za-z0-9 ._/~$*:()-,')"
     exit 0
   fi
-fi
+}
 
 # Recognize equivalent Hosted origins before dependency checks or mode selection.
 # A malformed URL on the Hosted hostname must not take the self-hosted fail-open
@@ -277,6 +283,8 @@ AUTH="${AXONFLOW_AUTH:-}"
 # axonflow_handle_envelope_response. See scripts/upgrade-prompt.sh.
 # shellcheck disable=SC1091
 . "${SCRIPT_DIR}/upgrade-prompt.sh"
+# shellcheck disable=SC2086 # a list of names
+axonflow_require $AXONFLOW_UPGRADE_FUNCTIONS || _axf_load_fail "scripts/upgrade-prompt.sh"
 
 # Emit a structured PreToolUse deny and stop (the hook's fail-closed shape).
 # Every such deny names the one command that stops AxonFlow in this session
@@ -519,7 +527,7 @@ fi
 PRECHECK_BODY=$(axonflow_mktemp)
 PRECHECK_HEADERS=$(axonflow_mktemp)
 trap 'rm -f "$PRECHECK_BODY" "$PRECHECK_HEADERS"; axonflow_pre_finish' EXIT
-HTTP_CODE=$(curl -sS --max-time "$REQUEST_TIMEOUT_SECONDS" \
+HTTP_CODE=$(curl -q -sS --max-time "$REQUEST_TIMEOUT_SECONDS" \
   -D "$PRECHECK_HEADERS" -o "$PRECHECK_BODY" -w '%{http_code}' \
   -X POST "${ENDPOINT}/api/v1/mcp-server" \
   -H "Content-Type: application/json" \
@@ -767,7 +775,7 @@ if [ "$REQUIRES_REDACTION" = "true" ] && [ -n "$REDACTED_STATEMENT" ]; then
 
   # Audit the redaction event (fire-and-forget) so it appears in compliance
   # reports alongside blocked events. Statement omitted — it contains raw PII.
-  curl -s --max-time "$REQUEST_TIMEOUT_SECONDS" -X POST "${ENDPOINT}/api/v1/mcp-server" \
+  curl -q -s --max-time "$REQUEST_TIMEOUT_SECONDS" -X POST "${ENDPOINT}/api/v1/mcp-server" \
     -H "Content-Type: application/json" \
     -H "Accept: application/json" \
     "${AUTH_HEADER[@]}" \
@@ -808,7 +816,7 @@ fi
 if [ "$ALLOWED" = "false" ]; then
   # Record the blocked attempt in the audit trail (fire-and-forget).
   # This ensures blocked events appear in audit search and compliance reports.
-  curl -s --max-time "$REQUEST_TIMEOUT_SECONDS" -X POST "${ENDPOINT}/api/v1/mcp-server" \
+  curl -q -s --max-time "$REQUEST_TIMEOUT_SECONDS" -X POST "${ENDPOINT}/api/v1/mcp-server" \
     -H "Content-Type: application/json" \
     -H "Accept: application/json" \
     "${AUTH_HEADER[@]}" \

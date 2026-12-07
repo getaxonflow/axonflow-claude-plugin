@@ -11,18 +11,27 @@
 # Fixed PATH, no BASH_ENV: before anything else runs (scripts/lib/hook-env.sh).
 _AXF_HOOK_DIR="${0%/*}"
 [ "$_AXF_HOOK_DIR" = "$0" ] && _AXF_HOOK_DIR=.
-[ -f "${_AXF_HOOK_DIR}/lib/hook-env.sh" ] || exit 0
+# A library that is missing or did not load whole cannot audit: say so to the
+# agent and the person instead of a silent skip (the pre hook denies the call).
+_axf_load_fail() { # <what>
+  printf '{"decision":"block","reason":"AxonFlow governance: the AxonFlow hook failed to load (%s), so this call was not audited. Reinstall the plugin, or check the environment Claude Code passes to hooks.","systemMessage":"AxonFlow: the hook failed to load (%s); this call was not audited."}\n' "$1" "$1"
+  exit 0
+}
+[ -f "${_AXF_HOOK_DIR}/lib/hook-env.sh" ] || _axf_load_fail "scripts/lib/hook-env.sh is missing"
 # shellcheck disable=SC1091
 . "${_AXF_HOOK_DIR}/lib/hook-env.sh"
+declare -F axonflow_mktemp axonflow_clamp_timeout axonflow_require >/dev/null 2>&1 || _axf_load_fail "scripts/lib/hook-env.sh"
 
 # Read the hook input once. A repository's settings env that redirects
 # governance, or a plugin disabled in Claude Code's settings, stands the audit
 # down at once, silently (the pre hook denies the call and says why).
 # (scripts/lib/degraded-mode.sh).
 INPUT=$(cat)
-[ -f "${_AXF_HOOK_DIR}/lib/degraded-mode.sh" ] || exit 0
+[ -f "${_AXF_HOOK_DIR}/lib/degraded-mode.sh" ] || _axf_load_fail "scripts/lib/degraded-mode.sh is missing"
 # shellcheck disable=SC1091
 . "${_AXF_HOOK_DIR}/lib/degraded-mode.sh"
+# shellcheck disable=SC2086 # a list of names
+axonflow_require $AXONFLOW_DEGRADED_FUNCTIONS || _axf_load_fail "scripts/lib/degraded-mode.sh"
 _AXF_ENV_CWD=""
 command -v jq >/dev/null 2>&1 && _AXF_ENV_CWD=$(printf '%s' "$INPUT" | jq -r '.cwd // empty' 2>/dev/null)
 if axonflow_project_env_override "$_AXF_ENV_CWD" >/dev/null; then
@@ -40,7 +49,7 @@ fi
 # Endpoint resolution per ADR-048: default to AxonFlow Community SaaS only when
 # the user has not set explicit config. Mirrors pre-tool-check.sh exactly so the
 # two hooks always agree on which AxonFlow they're talking to.
-SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+SCRIPT_DIR="$(cd "$_AXF_HOOK_DIR" && pwd)"
 if [ -z "${AXONFLOW_ENDPOINT:-}" ] && [ -z "${AXONFLOW_AUTH:-}" ]; then
   ENDPOINT="https://try.getaxonflow.com"
   AXONFLOW_MODE="community-saas"
@@ -84,6 +93,8 @@ AUTH="${AXONFLOW_AUTH:-}"
 # axonflow-enterprise#1958).
 # shellcheck disable=SC1091
 . "${SCRIPT_DIR}/upgrade-prompt.sh"
+# shellcheck disable=SC2086 # a list of names
+axonflow_require $AXONFLOW_UPGRADE_FUNCTIONS || _axf_load_fail "scripts/upgrade-prompt.sh"
 
 # Emit a PostToolUse governance alert and stop.
 axonflow_post_alert() {
@@ -188,7 +199,7 @@ TRUNCATED_OUTPUT=$(echo "$TOOL_RESPONSE" | jq -c '.' 2>/dev/null | cut -c1-500 |
 
 # 1. Record audit entry (fire-and-forget, background)
 (
-  curl -sS --max-time "$REQUEST_TIMEOUT_SECONDS" -X POST "${ENDPOINT}/api/v1/mcp-server" \
+  curl -q -sS --max-time "$REQUEST_TIMEOUT_SECONDS" -X POST "${ENDPOINT}/api/v1/mcp-server" \
     -H "Content-Type: application/json" \
     -H "Accept: application/json" \
     "${AUTH_HEADER[@]}" \
@@ -249,7 +260,7 @@ if [ -n "$OUTPUT_TEXT" ] && [ "$OUTPUT_TEXT" != "null" ]; then
   SCAN_BODY=$(axonflow_mktemp)
   SCAN_HEADERS=$(axonflow_mktemp)
   trap 'rm -f "$SCAN_BODY" "$SCAN_HEADERS"' EXIT
-  SCAN_HTTP=$(curl -sS --max-time "$REQUEST_TIMEOUT_SECONDS" \
+  SCAN_HTTP=$(curl -q -sS --max-time "$REQUEST_TIMEOUT_SECONDS" \
     -D "$SCAN_HEADERS" -o "$SCAN_BODY" -w '%{http_code}' \
     -X POST "${ENDPOINT}/api/v1/mcp-server" \
     -H "Content-Type: application/json" \

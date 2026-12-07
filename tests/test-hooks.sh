@@ -1054,8 +1054,8 @@ assert_eq "Exit code is 0 with boundary multi-byte char" "0" "$EXIT_CODE"
 echo ""
 echo "--- Static: post-tool-audit uses -sS consistently ---"
 # Match 'curl -s ' but not 'curl -sS' — use regex: 'curl -s ' not followed by S
-BARE_S_COUNT=$(grep -cE 'curl -s [^S]' "$PLUGIN_DIR/scripts/post-tool-audit.sh" || true)
-SS_COUNT=$(grep -c 'curl -sS' "$PLUGIN_DIR/scripts/post-tool-audit.sh" || true)
+BARE_S_COUNT=$(grep -cE 'curl (-q )?-s [^S]' "$PLUGIN_DIR/scripts/post-tool-audit.sh" || true)
+SS_COUNT=$(grep -cE 'curl (-q )?-sS' "$PLUGIN_DIR/scripts/post-tool-audit.sh" || true)
 assert_eq "No bare 'curl -s ' in post-tool-audit" "0" "$BARE_S_COUNT"
 if [ "$SS_COUNT" -gt 0 ]; then
     echo "  PASS: post-tool-audit has $SS_COUNT 'curl -sS' calls"

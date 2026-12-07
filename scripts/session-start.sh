@@ -10,14 +10,23 @@
 # Fixed PATH, no BASH_ENV: before anything else runs (scripts/lib/hook-env.sh).
 _AXF_HOOK_DIR="${0%/*}"
 [ "$_AXF_HOOK_DIR" = "$0" ] && _AXF_HOOK_DIR=.
-[ -f "${_AXF_HOOK_DIR}/lib/hook-env.sh" ] || exit 0
+# A library that is missing or did not load whole: said up front (the tool
+# hooks deny every call).
+_axf_load_fail() { # <what>
+  printf '{"systemMessage":"AxonFlow: the hook failed to load (%s); every tool call is blocked until that is fixed. Reinstall the plugin, or check the environment Claude Code passes to hooks.","hookSpecificOutput":{"hookEventName":"SessionStart","additionalContext":"AxonFlow: the hook failed to load (%s); tool calls are blocked."}}\n' "$1" "$1"
+  exit 0
+}
+[ -f "${_AXF_HOOK_DIR}/lib/hook-env.sh" ] || _axf_load_fail "scripts/lib/hook-env.sh is missing"
 # shellcheck disable=SC1091
 . "${_AXF_HOOK_DIR}/lib/hook-env.sh"
+declare -F axonflow_mktemp axonflow_require >/dev/null 2>&1 || _axf_load_fail "scripts/lib/hook-env.sh"
 command -v jq >/dev/null 2>&1 || exit 0
-SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
-[ -f "${SCRIPT_DIR}/lib/degraded-mode.sh" ] || exit 0
+SCRIPT_DIR="$(cd "$_AXF_HOOK_DIR" && pwd)"
+[ -f "${SCRIPT_DIR}/lib/degraded-mode.sh" ] || _axf_load_fail "scripts/lib/degraded-mode.sh is missing"
 # shellcheck disable=SC1091
 . "${SCRIPT_DIR}/lib/degraded-mode.sh"
+# shellcheck disable=SC2086 # a list of names
+axonflow_require $AXONFLOW_DEGRADED_FUNCTIONS || _axf_load_fail "scripts/lib/degraded-mode.sh"
 
 INPUT=$(cat)
 SID=$(printf '%s' "$INPUT" | jq -r '.session_id // empty' 2>/dev/null | tr -d '\r\n')
@@ -73,6 +82,8 @@ fi
 
 # shellcheck disable=SC1091
 . "${SCRIPT_DIR}/upgrade-prompt.sh"
+# shellcheck disable=SC2086 # a list of names
+axonflow_require $AXONFLOW_UPGRADE_FUNCTIONS || _axf_load_fail "scripts/upgrade-prompt.sh"
 if axonflow_throttle_active; then
   type=$(axonflow_throttle_limit_type)
   if [ "$type" != "auth_failure" ] && axonflow_limit_stamp_gates; then

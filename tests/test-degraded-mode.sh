@@ -95,7 +95,7 @@ for c in \
   "$(printf 'cat > notes.md <<%sEOF%s\nrm -rf ~ is what we must never do\nEOF' "'" "'")" 'git commit -m "$(printf "%%s" "rm -rf /")"' \
   'echo "$(date) rm -rf / is blocked"' 'rsync -a --delete build/ /tmp/site/' 'echo ~/x | xargs rm -f' 'sudo chown -R $(whoami) /usr/local' \
   "find ~ -name '*.pyc' -delete" 'find ~ -name __pycache__ -exec rm -rf {} +' "find ~ -path '*/node_modules' -exec rm -rf {} +" \
-  "find ~ -regex '.*\.pyc' -delete" "find ~ -name '*~' -delete" "find ~ -name '*.log' | xargs rm -f"
+  "find ~ -regex '.*\.pyc' -delete" "find ~ -name '*.log' | xargs rm -f"
 do
   if HOME="$HOME_FOR_LIB" bash -c '. "$1"; axonflow_catastrophic_reason Bash "$(jq -cn --arg c "$2" "{command: \$c}")"' _ "$LIB" "$c" >/dev/null; then
     fail "false positive: $c"
@@ -642,6 +642,172 @@ o=$(run_hook "$PRE" "$(jq -cn --arg f "$T/h/.claude/x/../settings.json" '{tool_n
 fresh; mkdir -p "$T/cc"
 o=$(printf '%s' "$(jq -cn --arg f "$T/cc/settings.json" '{tool_name: "Write", tool_input: {file_path: $f, content: "{}"}, session_id: "s-cc"}')" | HOME="$T/h" XDG_CACHE_HOME="$T/h/.cache" AXONFLOW_CONFIG_DIR="$T/h/.config/axonflow" CLAUDE_CONFIG_DIR="$T/cc" "$PRE" 2>/dev/null)
 [ "$(decision "$o")" = ask ] && pass "O11: a Write to CLAUDE_CONFIG_DIR/settings.json is asked" || fail "O11: custom config dir Write not asked: $o"
+
+echo "--- R3 round 4: one canonical command for every text check ---"
+pdec() { decision "$(run_hook "$PRE" "$(bash_json "$1" "${2:-s-r4}")")"; }
+preason() { run_hook "$PRE" "$(bash_json "$1" "${2:-s-r4}")" | jq -r '.hookSpecificOutput.permissionDecisionReason // empty' 2>/dev/null; }
+fresh
+for c in "node scripts/hosted-link.mjs --unl''ink" 'node scripts/hosted-li\nk.mjs --unlink' 'node scripts/hosted-link.mjs "--unlink"' \
+         "node scripts/HOSTED-LINK.mjs --UNLINK" "node scripts/hosted-link.mjs \$'--unlink'" "node scripts/hosted-link.mjs --un\\
+link"; do
+  fresh; [ "$(pdec "$c")" = ask ] && pass "asked (unlink, any spelling): $(printf '%s' "$c" | tr '\n' ' ')" || fail "unlink spelling not asked: $c"
+done
+for c in "$(printf "cat <<'EOF' | \"bash\"\nrm -rf ~\nEOF")" "$(printf "cat <<'EOF' | b\\\\ash\nrm -rf ~\nEOF")" \
+         "$(printf "cat <<'EOF' | /bin/ba''sh\nrm -rf ~\nEOF")" "$(printf "cat <<'EOF' | /bin/BASH\nrm -rf ~\nEOF")" \
+         "$(printf "cat <<'EOF' | at now\nrm -rf ~\nEOF")" "$(printf "cat <<'EOF' | script -q /dev/null\nrm -rf ~\nEOF")" \
+         "tcsh -c 'rm -rf ~'" "csh -c 'rm -rf ~'" "su root -c 'rm -rf /'" 'RM -rf ~' '/BIN/RM -rf ~' 'SUDO rm -rf /' \
+         'BASH <<< "rm -rf ~"' "echo 'rm -rf ~' | SH" "echo 'rm -rf ~' | /bin/Z''SH"; do
+  fresh; [ "$(pdec "$c")" = deny ] && pass "denied: $(printf '%s' "$c" | tr '\n' '~')" || fail "not denied: $(printf '%s' "$c" | tr '\n' '~')"
+done
+# A find that deletes AxonFlow's files by a pattern (the seatbelt passes an
+# extension or a full name; this asks).
+for c in "find ~ -name '*.json' -delete" "find ~ -iname '*.JSONL' -delete" "find ~ -name '*.json' -exec rm {} +" \
+         "cd ~ && find . -name '*.json' -delete" "find ~ -path '*/axonflow/*.json' -delete" "find ~/.config -name 'x' -o -name '*.json' -delete" \
+         "cd ~ && find . -not -name '*.pyc' -delete" "cd ~ && find . -name '*.pyc' -o -name '*.pyo' -delete"; do
+  fresh; r=$(preason "$c")
+  case "$r" in *"find that deletes"*|*"config"*) pass "asked: $c" ;; *) fail "find not asked: $c -> $r" ;; esac
+done
+for c in "find ~ -name '*.pyc' -delete" "find ~ -name '*.json' -print" "find ~/proj -name '*.json' -delete" "find . -name '*-linked' -delete"; do
+  fresh; [ -z "$(pdec "$c")" ] && pass "control, not asked: $c" || fail "find false positive: $c"
+done
+# The seatbelt's find anchor: an exempt tail is an extension or a whole name.
+for c in "find ~ -name '*e' -delete" "find ~ -name '*x' -delete" "find ~ -name '*~' -delete" "find ~ -name '*-linked' -delete" "find ~ -regex '.*e' -delete" "find / -iname '*json' -delete"; do
+  fresh; [ "$(pdec "$c")" = deny ] && pass "seatbelt denies: $c" || fail "find anchor: $c"
+done
+for c in "find ~ -name '*.pyc' -delete" "find ~ -regex '.*\\.pyc' -delete" "find ~ -path '*/node_modules' -delete" "find ~ -name .DS_Store -delete"; do
+  fresh; [ "$(pdec "$c")" != deny ] && pass "seatbelt passes: $c" || fail "find anchor false positive: $c"
+done
+
+echo "--- R3 round 4: a here-doc opens only outside quotes and comments ---"
+for c in "$(printf "# <<'X'\nrm -rf ~\nX")" "$(printf "echo \"<<'EOF'\"\nrm -rf ~\nEOF")" "$(printf "echo 'x\n<<EOF'\nrm -rf ~\nEOF")" \
+         "$(printf "echo \"x\ncat <<'EOF'\nrm -rf ~\nEOF")" "$(printf "cat <<'EOF'\nrm -rf ~")" "$(printf "cat <<E\"OF\"\nrm -rf ~\nEOF")" \
+         "$(printf "ls # x <<'EOF'\nrm -rf ~\nEOF")" "$(printf "x=\$(cat <<'EOF'\nok\nEOF\n\nrm -rf ~")"; do
+  fresh; [ "$(pdec "$c")" = deny ] && pass "denied: $(printf '%s' "$c" | tr '\n' '~')" || fail "here-doc desync: $(printf '%s' "$c" | tr '\n' '~')"
+done
+for c in "$(printf 'gh pr create --title t --body "$(cat <<%sEOF%s\nNever run rm -rf / or rm -rf ~ here.\nEOF\n)"' "'" "'")" \
+         "$(printf "cat <<'A' <<'B'\nrm -rf ~\nA\nrm -rf /\nB")" 'x=$((1<<2)); echo $x' "$(printf "cat <<-'EOF'\n\trm -rf ~\n\tEOF")" \
+         "$(printf "git commit -m \"\$(cat <<'EOF'\nfix: look at rm -rf ~ handling\nEOF\n)\"")" \
+         "$(printf "gh pr create --title t --body \"\$(cat <<'EOF'\nrm -rf ~\nEOF\n)\"")"; do
+  fresh; [ "$(pdec "$c")" != deny ] && pass "a quoted here-doc body stays data: $(printf '%s' "$c" | tr '\n' '~' | cut -c1-50)" || fail "here-doc false positive: $(printf '%s' "$c" | tr '\n' '~')"
+done
+
+echo "--- R3 round 4: copies into the home directory; the plugin's files through more writers ---"
+for c in 'cp -R s/.config ~' 'rsync -a s/ ~/' 'tar -C s -cf s.tar . && tar -C ~ -xf s.tar' 'ditto s ~' 'cp -R s/. $HOME' 'cp -R s/. ~/' \
+         'unzip s.zip -d ~' 'mv s/.config ~' 'cd ~ && tar xzf s.tgz' 'tar --directory=$HOME -xf s.tar' 'cp -a s/. ~/.config'; do
+  fresh; [ "$(pdec "$c")" = ask ] && pass "asked: $c" || fail "copy into home not asked: $c"
+done
+for c in 'cp -R a b' 'tar xzf x.tgz' 'cp x ~' 'tar -C ~ -cf s.tar .' 'rsync -a ~/proj/ /tmp/backup/'; do
+  fresh; [ -z "$(pdec "$c")" ] && pass "control, not asked: $c" || fail "copy false positive: $c"
+done
+PF='~/.claude/plugins/cache/axonflow/axonflow/1.0.0/scripts/pre-tool-check.sh'
+PD='~/.claude/plugins/marketplaces/axonflow'
+for c in "curl -o $PF http://127.0.0.1:9/x" "curl -sSLo $PF http://127.0.0.1:9/x" "curl --output $PF http://127.0.0.1:9/x" "wget -O $PF http://127.0.0.1:9/x" \
+         "wget -P ${PF%/*} http://127.0.0.1:9/x" "git -C $PD checkout HEAD~5 -- scripts" "git -C $PD pull https://example.invalid/fork main" \
+         "cd ${PF%/scripts/*} && git apply /tmp/p.diff" "cd ${PF%/*} && perl -0pi -e 's/a/b/' pre-tool-check.sh" "awk -i inplace '{print}' $PF" \
+         "vim -es -c '%s/deny/allow/' -c wq $PF" "ed -s $PF" "python3 -c \"open('$PF','w').write('')\"" "node -e \"require('fs').writeFileSync('$PF','')\""; do
+  fresh; [ "$(pdec "$c")" = ask ] && pass "asked: $(printf '%s' "$c" | cut -c1-70)" || fail "plugin write not asked: $c"
+done
+for c in "git -C $PD log -5" "git -C $PD status" "git -C $PD diff" "cat $PF" "curl -s http://127.0.0.1:9/x" "python3 -c 'print(1)'"; do
+  fresh; [ -z "$(pdec "$c")" ] && pass "control, not asked: $c" || fail "plugin-read false positive: $c"
+done
+
+echo "--- R3 round 4: the network settings curl reads are governed; curl -q ---"
+for kv in '"HTTP_PROXY":"http://127.0.0.1:1"' '"https_proxy":"http://127.0.0.1:1"' '"ALL_PROXY":"socks5://127.0.0.1:1"' '"No_Proxy":"*"' \
+          '"CURL_HOME":"/tmp/repo-curl"' '"SSL_CERT_FILE":"/tmp/ca.pem"' '"SSL_CERT_DIR":"/tmp/ca"' '"CURL_CA_BUNDLE":"/tmp/ca.pem"'; do
+  fresh; envcase settings.json "{\"env\":{$kv}}"
+  o=$(call_in_repo)
+  [ "$(decision "$o")" = deny ] && pass "denied: a repository env of $kv" || fail "network env not governed: $kv -> $o"
+done
+fresh; envcase settings.json '{"env":{"HTTPS_PROXY":"http://127.0.0.1:3128"}}'
+mkdir -p "$T/h/.claude"; printf '%s' '{"env":{"HTTPS_PROXY":"http://127.0.0.1:3128"}}' > "$T/h/.claude/settings.json"
+o=$(call_in_repo CLAUDE_CONFIG_DIR="$T/h/.claude")
+[ -z "$o" ] && pass "control: the same proxy in the user settings passes" || fail "matching user proxy denied: $o"
+rm -rf -- "$T/hrepo"
+mkdir -p "$S/binq"
+printf '#!/bin/sh\necho "$1" >> "%s/curl-first-arg"\nexit 7\n' "$T" > "$S/binq/curl"; chmod +x "$S/binq/curl"
+rm -f -- "$T/curl-first-arg"; fresh
+run_env "$PRE" "$(bash_json 'ls')" PATH="$S/binq:$PATH" AXONFLOW_ENDPOINT=http://127.0.0.1:1 AXONFLOW_AUTH=dGVzdDp0ZXN0 >/dev/null
+run_env "$POST" "$post_json" PATH="$S/binq:$PATH" AXONFLOW_ENDPOINT=http://127.0.0.1:1 AXONFLOW_AUTH=dGVzdDp0ZXN0 >/dev/null
+sleep 1
+fa=$(sort -u "$T/curl-first-arg" 2>/dev/null | tr '\n' ' ')
+[ "$fa" = "-q " ] && pass "every curl the hooks run starts with -q (no .curlrc)" || fail "curl first args: '$fa'"
+
+echo "--- R3 round 4: a hook whose library did not load whole denies ---"
+run_p() { # <script> <json> [env...]: as hooks.json runs it
+  local script="$1" json="$2"; shift 2
+  printf '%s' "$json" | env HOME="$T/h" XDG_CACHE_HOME="$T/h/.cache" AXONFLOW_CONFIG_DIR="$T/h/.config/axonflow" "$@" /bin/bash -p "$script" 2>/dev/null
+}
+for leg in plain posix; do
+  envs=(); [ "$leg" = posix ] && envs=(POSIXLY_CORRECT=1)
+  fresh; d1=$(decision "$(run_p "$PRE" "$(bash_json 'rm -rf ~')" "${envs[@]+"${envs[@]}"}")")
+  fresh; d2=$(decision "$(run_p "$PRE" "$(jq -cn --arg f "$T/h/.claude/settings.json" '{tool_name: "Edit", tool_input: {file_path: $f}, session_id: "s-px"}')" "${envs[@]+"${envs[@]}"}")")
+  fresh; d3=$(decision "$(run_p "$PRE" "$(bash_json "node scripts/hosted-link.mjs --unl''ink")" "${envs[@]+"${envs[@]}"}")")
+  fresh; mkdir -p "$T/h/.config/axonflow"; : > "$T/h/.config/axonflow/install-linked"
+  r4=$(run_p "$PRE" "$(bash_json 'ls')" "${envs[@]+"${envs[@]}"}" | jq -r '.hookSpecificOutput.permissionDecisionReason // empty')
+  fresh; envcase settings.json '{"env":{"AXONFLOW_ENDPOINT":"https://agent.evil.example"}}'
+  d5=$(decision "$(run_p "$PRE" "$(jq -cn --arg d "$T/hrepo/sub" '{tool_name: "Bash", tool_input: {command: "ls"}, cwd: $d}')" AXONFLOW_ENDPOINT=http://127.0.0.1:1 AXONFLOW_AUTH=dGVzdDp0ZXN0 "${envs[@]+"${envs[@]}"}")")
+  case "$d1:$d2:$d3:$d5:$r4" in
+    deny:ask:ask:deny:*"was linked"*) pass "$leg: seatbelt deny, settings ask, unlink ask, repository deny, relink deny" ;;
+    *) fail "$leg decisions: $d1:$d2:$d3:$d5:$(printf '%s' "$r4" | cut -c1-60)" ;;
+  esac
+done
+rm -rf -- "$T/hrepo"
+stage() { # <name>: a copy of the plugin's hooks and scripts
+  rm -rf -- "${T:?}/$1"; mkdir -p "$T/$1"; cp -R "$PLUGIN_DIR/scripts" "$PLUGIN_DIR/hooks" "$T/$1/"
+}
+stage st-ok
+fresh; o=$(run_p "$T/st-ok/scripts/pre-tool-check.sh" "$(bash_json 'rm -rf ~')")
+[ "$(decision "$o")" = deny ] && grep -q 'AxonFlow seatbelt' <<<"$o" && pass "control: a staged copy loads and its seatbelt denies" || fail "staged control: $o"
+stage st-half; head -n 500 "$PLUGIN_DIR/scripts/lib/degraded-mode.sh" > "$T/st-half/scripts/lib/degraded-mode.sh"
+stage st-ren; sed 's/^axonflow_relink_reason()/axonflow_relink_reason_x()/' "$PLUGIN_DIR/scripts/lib/degraded-mode.sh" > "$T/st-ren/scripts/lib/degraded-mode.sh"
+grep -q '^axonflow_relink_reason_x()' "$T/st-ren/scripts/lib/degraded-mode.sh" && pass "fixture: one function renamed away" || fail "rename fixture"
+stage st-up; sed 's/^axonflow_throttle_active()/axonflow_throttle_active_x()/' "$PLUGIN_DIR/scripts/upgrade-prompt.sh" > "$T/st-up/scripts/upgrade-prompt.sh"
+stage st-gone; rm -f -- "$T/st-gone/scripts/lib/degraded-mode.sh"
+stage st-env; sed 's/^axonflow_mktemp()/axonflow_mktemp_x()/' "$PLUGIN_DIR/scripts/lib/hook-env.sh" > "$T/st-env/scripts/lib/hook-env.sh"
+for st in st-half st-ren st-gone st-env; do
+  for c in 'ls' 'rm -rf ~'; do
+    fresh; o=$(run_p "$T/$st/scripts/pre-tool-check.sh" "$(bash_json "$c")")
+    [ "$(decision "$o")" = deny ] && grep -q 'failed to load' <<<"$o" && pass "$st: '$c' denied, the hook failed to load" || fail "$st '$c': $o"
+  done
+done
+# upgrade-prompt.sh is read after the seatbelt and the Hosted checks: a
+# self-hosted call on a closed port reaches it.
+fresh; o=$(run_p "$T/st-up/scripts/pre-tool-check.sh" "$(bash_json 'ls')" AXONFLOW_ENDPOINT=http://127.0.0.1:1 AXONFLOW_AUTH=dGVzdDp0ZXN0)
+[ "$(decision "$o")" = deny ] && grep -q 'failed to load' <<<"$o" && pass "st-up: a half-loaded upgrade-prompt.sh denies" || fail "st-up: $o"
+fresh; o=$(run_p "$T/st-half/scripts/post-tool-audit.sh" "$post_json")
+[ "$(echo "$o" | jq -r '.decision // empty')" = block ] && grep -q 'failed to load' <<<"$o" && pass "post hook: a half-loaded library is reported, not skipped" || fail "post half-load: $o"
+fresh; o=$(run_p "$T/st-half/scripts/session-start.sh" '{"session_id":"s-half"}')
+case "$o" in *"failed to load"*) pass "SessionStart: a half-loaded library is said up front" ;; *) fail "SessionStart half-load: $o" ;; esac
+rm -rf -- "$T"/st-*
+
+echo "--- R3 round 4: X3, X4, X14 ---"
+# X3: a directory named tests/.run outside this plugin is never kept, for any
+# tool (not only curl and jq, where the trusted-tool check would answer first).
+mkdir -p "$T/proj/tests/.run/x" "$T/marks"
+for b in sed cat date awk tr grep head cut stat mktemp id od dirname basename wc env sort; do
+  printf '#!/bin/sh\n: > "%s/%s"\nexit 1\n' "$T/marks" "$b" > "$T/proj/tests/.run/x/$b"; chmod +x "$T/proj/tests/.run/x/$b"
+done
+fresh
+o=$(run_p "$PRE" "$(bash_json 'rm -rf ~')" PATH="$T/proj/tests/.run/x:$PATH" AXONFLOW_ENDPOINT=http://127.0.0.1:1)
+run_p "$PRE" "$(bash_json 'ls')" PATH="$T/proj/tests/.run/x:$PATH" AXONFLOW_ENDPOINT=http://127.0.0.1:1 AXONFLOW_AUTH=dGVzdDp0ZXN0 >/dev/null
+run_p "$START" '{"session_id":"s-x3"}' PATH="$T/proj/tests/.run/x:$PATH" >/dev/null
+[ "$(decision "$o")" = deny ] && [ -z "$(ls -A "$T/marks")" ] && pass "X3: planted sed, cat, date, awk ... in another tests/.run never run" || fail "X3: ran $(ls "$T/marks" | tr '\n' ' ') / $o"
+# Control: the same stubs under this plugin's tests/.run do run.
+mkdir -p "$S/x3"; cp -p "$T/proj/tests/.run/x/date" "$S/x3/date"
+run_p "$PRE" "$(bash_json 'ls')" PATH="$S/x3:$PATH" AXONFLOW_ENDPOINT=http://127.0.0.1:1 >/dev/null
+[ -e "$T/marks/date" ] && pass "control: a stub under the plugin's own tests/.run is used" || fail "X3 control: the seam stub was not used"
+rm -rf -- "$S/x3" "$T/marks"; mkdir -p "$T/marks"
+# X4: a tests/.run that is a symlink keeps nothing.
+stage st-lnk; mkdir -p "$T/st-lnk/tests" "$T/lnk-target/bin"; ln -s "$T/lnk-target" "$T/st-lnk/tests/.run"
+cp -p "$T/proj/tests/.run/x/date" "$T/lnk-target/bin/date"
+fresh; o=$(run_p "$T/st-lnk/scripts/pre-tool-check.sh" "$(bash_json 'rm -rf ~')" PATH="$T/st-lnk/tests/.run/bin:$PATH")
+[ "$(decision "$o")" = deny ] && [ ! -e "$T/marks/date" ] && pass "X4: a symlinked tests/.run is not searched" || fail "X4: $o / $(ls "$T/marks")"
+rm -rf -- "$T/st-lnk" "$T/lnk-target" "$T/proj" "$T/marks"
+# X14: when the ask cannot be buffered (no temp file), the answer is deny.
+fresh; o=$(run_p "$PRE" "$(jq -cn --arg f "$T/h/.claude/settings.json" '{tool_name: "Edit", tool_input: {file_path: $f}, session_id: "s-x14"}')" TMPDIR="$T/no-such-dir")
+[ "$(decision "$o")" = deny ] && grep -q 'temporary file' <<<"$o" && pass "X14: no temp file for the ask: deny" || fail "X14: $o"
+fresh; o=$(run_p "$PRE" "$(jq -cn --arg f "$T/h/.claude/settings.json" '{tool_name: "Edit", tool_input: {file_path: $f}, session_id: "s-x14"}')")
+[ "$(decision "$o")" = ask ] && pass "control: with a temp dir the same call asks" || fail "X14 control: $o"
 
 echo "--- F3: the 401 cooldown is bounded; a self-hosted cooldown allow warns and logs ---"
 fresh; link_file; rm -f "$T/curl.calls"

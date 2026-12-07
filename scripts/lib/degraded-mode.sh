@@ -83,11 +83,16 @@ _axonflow_catastrophic_segment() {
   n=${#words[@]}
   # \rm and rm run the same program (the backslash only skips an alias).
   for i in "${!words[@]}"; do words[$i]="${words[$i]#\\}"; done
+  # The same words in lower case, for the command names: a case-insensitive
+  # file system runs /bin/RM and SUDO as rm and sudo.
+  [ "$n" -gt 0 ] || return 1
+  local -a lwords
+  read -r -a lwords <<<"$(printf '%s' "${words[*]}" | tr '[:upper:]' '[:lower:]')" || true
   i=0
   # Skip wrappers that run the next word as the command.
   local wrapper=""
   while [ "$i" -lt "$n" ]; do
-    w="${words[$i]}"
+    w="${lwords[$i]:-}"
     case "$w" in
       sudo|doas|command|nohup|nice|time|exec|builtin|env|xargs|caffeinate|timeout|gtimeout|coproc|watch) wrapper="$w"; i=$((i + 1)) ;;
       # Shell keywords that start a command list run the next word too.
@@ -95,7 +100,7 @@ _axonflow_catastrophic_segment() {
       -*)
         [ -n "$wrapper" ] || break
         # Options that take a value: skip the value too (sudo -u root, env -u X, timeout -s KILL).
-        case "$wrapper:$w" in
+        case "$wrapper:${words[$i]}" in
           sudo:-u|sudo:-g|sudo:-h|sudo:-p|sudo:-C|sudo:-U|sudo:-r|sudo:-t|sudo:-D|sudo:-T|doas:-u|doas:-C|env:-u|env:-C|env:-S|env:-P|timeout:-s|timeout:-k|gtimeout:-s|gtimeout:-k|nice:-n|watch:-n|xargs:-I|xargs:-n|xargs:-P|xargs:-L|xargs:-s|xargs:-E|xargs:-d) i=$((i + 2)) ;;
           *) i=$((i + 1)) ;;
         esac
@@ -107,12 +112,12 @@ _axonflow_catastrophic_segment() {
   done
   [ "$i" -lt "$n" ] || return 1
   # r\m runs rm: backslashes inside the command word are quoting only.
-  base="${words[$i]//\\/}"
+  base="${lwords[$i]//\\/}"
   base="${base##*/}"
   # A command word built at run time ($(echo rm), $X, ${RM:-rm}) may be rm.
   case "${words[$i]}" in __AXF_SUB__*|\$*) base="rm" ;; esac
   case "$base" in
-    bash|sh|zsh|dash|ksh|fish|eval)
+    bash|sh|zsh|dash|ksh|csh|tcsh|fish|su|eval)
       [ "$depth" -lt 3 ] || return 1
       if [ "$base" = eval ]; then
         rest="${words[*]:$((i + 1))}"
@@ -229,26 +234,27 @@ _axonflow_catastrophic_segment() {
 }
 
 # _axonflow_find_anchored <test> <pattern>: 0 when a find name or path test
-# narrows the walk to specific entries: a fixed name (.DS_Store, __pycache__)
-# or a pattern that ends in a literal part with a letter or digit after its
-# last wildcard (*.pyc, */node_modules, *~). A pattern of wildcards and
-# classes only (*, .*, ?*, [a-z]*, */*) matches nearly everything: not a
-# filter. A -regex counts only as ".*" plus such a literal tail (.*\.pyc).
+# narrows the walk to specific entries: a fully literal name (.DS_Store,
+# __pycache__), or a pattern whose literal part after its last wildcard is an
+# extension (*.pyc, *.log) or a whole path component (*/node_modules). A
+# shorter tail (*e, *x, *~, *-linked) matches too much to count, and so does
+# a pattern of wildcards and classes only (*, .*, ?*, [a-z]*, */*). A -regex
+# counts only as ".*" plus such a tail (.*\.pyc, .*/node_modules).
 _axonflow_find_anchored() {
   local t="$1" p="$2" tail
   [ -n "$p" ] || return 1
   case "$t" in
     -regex|-iregex)
-      [[ "$p" =~ ^\.\*(\\\.|/)?[A-Za-z0-9_~-]+((\\\.|/)[A-Za-z0-9_~-]+)*\$?$ ]]
+      [[ "$p" =~ ^\.\*(\\\.|/)[A-Za-z0-9_~-]+((\\\.|/)[A-Za-z0-9_~-]+)*\$?$ ]]
       return
       ;;
   esac
   if [[ "$p" =~ ^.*[]*?[](.*)$ ]]; then
     tail="${BASH_REMATCH[1]}"
-  else
-    tail="$p"
+    [[ "$tail" =~ ^[./][A-Za-z0-9_-] ]]
+    return
   fi
-  [[ "$tail" =~ [A-Za-z0-9_~-] ]]
+  [[ "$p" =~ [A-Za-z0-9_~-] ]]
 }
 
 # _axonflow_find_filtered <find arguments...>: 0 when the find has an
@@ -351,40 +357,87 @@ $(printf '%s\n' "$cmd" | LC_ALL=C awk '
   # is fully quoted (<<'"'"'EOF'"'"' or <<"EOF": no expansion inside), and no shell,
   # interpreter or wrapper word appears in the command outside the bodies
   # (bash <<EOF, cat <<EOF | sh, sudo/env/exec bash, sh -c "$(cat <<EOF)",
-  # cat <<EOF > x.sh && bash x.sh). Any other body is scanned as commands.
-  # A delimiter with a backslash or partial quoting counts as unquoted.
-  # Line continuations are joined later.
+  # cat <<EOF > x.sh && bash x.sh), with quotes and backslashes dropped and
+  # case ignored ("bash", b\ash, /bin/BA'"''"'SH). Any other body is scanned as
+  # commands. Only a << outside quotes and comments opens a here-doc (a
+  # $( ) inside double quotes is code again), so `# <<X` and `echo "<<X"` open
+  # nothing. When the scan cannot be sure (a quote or $( left open, a here-doc
+  # never closed, a << it cannot read), no line is exempt. Line
+  # continuations are joined later.
   { L[NR] = $0 }
-  END {
-    skip = ""
-    for (i = 1; i <= NR; i++) {
-      if (skip != "") {
-        t = L[i]; if (strip) sub(/^\t+/, "", t)
-        body[i] = 1; qd[i] = quoted
-        if (t == skip) { skip = ""; delim[i] = 1 }
+  function push(t) { sp++; Q[sp] = ""; T[sp] = t; P[sp] = 0 }
+  function term(c) { return (c == "" || index(" \t;|&<>()", c) > 0) }
+  # scan(s): quote, $( ) and comment state across lines; queues the
+  # here-docs this line opens. Returns 1 when the line ends in a backslash
+  # outside single quotes (the command continues on the next line).
+  function scan(s,   i, n, c, nx, q, rest, off, d, qt, st, pv) {
+    n = length(s)
+    for (i = 1; i <= n; i++) {
+      c = substr(s, i, 1); nx = substr(s, i + 1, 1); q = Q[sp]
+      if (q == "\047") { if (c == "\047") Q[sp] = ""; continue }
+      if (c == "\\") { if (i == n) return 1; i++; continue }
+      if (q == "A") { if (c == "\047") Q[sp] = ""; continue }
+      if (q == "\"") {
+        if (c == "\"") Q[sp] = ""
+        else if (c == "$" && nx == "(") { push("$"); i++ }
+        else if (c == "`") { if (T[sp] == "`") sp--; else push("`") }
         continue
       }
-      s = L[i]; p = index(s, "<<")
-      while (p > 0 && (substr(s, p + 2, 1) == "<" || (p > 1 && substr(s, p - 1, 1) == "<"))) {
-        np = index(substr(s, p + 3), "<<"); p = (np > 0 ? p + 2 + np : 0)
+      pv = (i > 1 ? substr(s, i - 1, 1) : "")
+      if (c == "#" && (pv == "" || index(" \t;|&()", pv) > 0)) return 0
+      if (c == "\047" || c == "\"") { Q[sp] = c; continue }
+      if (c == "$" && nx == "\047") { Q[sp] = "A"; i++; continue }
+      if (c == "$" && nx == "(") { push("$"); i++; continue }
+      if (c == "`") { if (T[sp] == "`") sp--; else push("`"); continue }
+      if (c == "(") { P[sp]++; continue }
+      if (c == ")") {
+        if (P[sp] > 0) P[sp]--
+        else if (sp > 0 && T[sp] == "$") sp--
+        continue
       }
-      if (p > 0) {
-        rest = substr(s, p + 2); strip = 0
-        if (substr(rest, 1, 1) == "-") { strip = 1; rest = substr(rest, 2) }
-        sub(/^[ \t]*/, "", rest)
-        quoted = 0
+      if (c == "<" && nx == "<") {
+        if (substr(s, i + 2, 1) == "<") { i += 2; continue }
+        rest = substr(s, i + 2); off = 2; st = 0
+        if (substr(rest, 1, 1) == "-") { st = 1; rest = substr(rest, 2); off++ }
+        match(rest, /^[ \t]*/); off += RLENGTH; rest = substr(rest, RLENGTH + 1)
+        d = ""; qt = 0
         if (match(rest, /^\047[A-Za-z_][A-Za-z0-9_]*\047/) || match(rest, /^"[A-Za-z_][A-Za-z0-9_]*"/)) {
-          d = substr(rest, 2, RLENGTH - 2); quoted = 1; skip = d
+          d = substr(rest, 2, RLENGTH - 2); qt = 1
         } else if (match(rest, /^[A-Za-z_][A-Za-z0-9_]*/)) {
-          nx = substr(rest, RLENGTH + 1, 1)
-          if (nx != "\\" && nx != "\047" && nx != "\"") { skip = substr(rest, 1, RLENGTH) }
+          d = substr(rest, 1, RLENGTH)
         }
+        if (d == "" || !term(substr(rest, RLENGTH + 1, 1))) { unsure = 1; return 0 }
+        np++; PD[np] = d; PQ[np] = qt; PS[np] = st
+        i += off + RLENGTH - 1
+        continue
       }
     }
+    return 0
+  }
+  END {
+    sp = 0; Q[0] = ""; T[0] = ""; P[0] = 0; np = 0; unsure = 0; cont = 0
+    for (i = 1; i <= NR; i++) {
+      cont = scan(L[i])
+      if (cont || np == 0) continue
+      # The bodies follow this line, in the order the here-docs were opened.
+      for (k = 1; k <= np; k++) {
+        found = 0
+        while (i < NR) {
+          i++; t = L[i]; if (PS[k]) sub(/^\t+/, "", t)
+          body[i] = 1; qd[i] = PQ[k]
+          if (t == PD[k]) { delim[i] = 1; found = 1; break }
+        }
+        if (!found) unsure = 1
+      }
+      np = 0
+    }
+    if (sp != 0 || Q[0] != "" || cont) unsure = 1
+    if (unsure) { for (i = 1; i <= NR; i++) print L[i]; exit }
     outside = ""
     for (i = 1; i <= NR; i++) if (!body[i]) outside = outside " " L[i] " "
+    outside = tolower(outside); gsub(/["\047\\]/, "", outside)
     gsub(/[;&|()`$<>\t]/, " ", outside)
-    shellword = (outside ~ /(^|[ \/])(sh|bash|zsh|dash|ksh|fish|eval|source|\.|exec|xargs|sudo|doas|env|nohup|command|time|watch|parallel|coproc)( |$)/)
+    shellword = (outside ~ /(^|[ \/])(sh|bash|zsh|dash|ksh|csh|tcsh|fish|eval|source|\.|exec|xargs|sudo|doas|su|env|nohup|command|time|watch|parallel|coproc|script|at)( |$)/)
     for (i = 1; i <= NR; i++) {
       if (body[i] && (delim[i] || (qd[i] && !shellword))) continue
       print L[i]
@@ -443,8 +496,8 @@ $(printf '%s\n' "$cmd" | LC_ALL=C awk '
     # text may run too, so it is also read with every quote dropped and split
     # on every separator, and a leading echo or printf (whose output a shell
     # would run) is dropped.
-    t = line; gsub(/["\047\\]/, "", t); gsub(/[;&|()`$<>{}\t\r\n]/, " ", t)
-    sw = ((" " t " ") ~ /[ \/](sh|bash|zsh|dash|ksh|fish|eval|source|\.|exec|xargs|sudo|doas|env|nohup|command|time|watch|parallel|coproc) /)
+    t = tolower(line); gsub(/["\047\\]/, "", t); gsub(/[;&|()`$<>{}\t\r\n]/, " ", t)
+    sw = ((" " t " ") ~ /[ \/](sh|bash|zsh|dash|ksh|csh|tcsh|fish|eval|source|\.|exec|xargs|sudo|doas|su|env|nohup|command|time|watch|parallel|coproc|script|at) /)
     if (open || sw) {
       fb = line; gsub(/["\047\\]/, "", fb); gsub(/[;&|(){}<>`\r]/, "\n", fb)
       m = split(fb, F, "\n")
@@ -773,7 +826,11 @@ _axonflow_protected_hit() {
            "${dirs[0]}/hosted-claude-code.json" "${dirs[0]}/try-registration.json" "${dirs[0]}/degraded-audit.jsonl" \
            "${dirs[0]}/$AXONFLOW_INSTALL_MARK" "${dirs[1]}/hosted-claude-code.json" "${dirs[1]}/seatbelt-off" \
            "${dirs[2]}/throttle-until" "${dirs[3]}/throttle-until"; do
-    # shellcheck disable=SC2053 # $p is matched as a glob on purpose
+    # $p is matched as a glob on purpose, the way the shell expands one: a
+    # wildcard never matches "/" (so with as many "/" on both sides, a match
+    # is a path match: *.json in a directory is not .claude/settings.json).
+    [ "${c//[!\/]/}" = "${p//[!\/]/}" ] || continue
+    # shellcheck disable=SC2053
     if [[ "$c" == $p ]]; then hit="$c"; rc=0; break; fi
   done
   if [ "$rc" = 1 ]; then
@@ -827,15 +884,251 @@ _axonflow_plugin_path_hit() {
   return "$rc"
 }
 
-# _axonflow_cmd_writes <command>: 0 when the command has a verb or operator
-# that writes files: a redirection, rm, mv, cp, ln, touch, tee, chmod, chown,
-# install, rsync, dd, truncate, mkdir, rmdir, unlink, patch, tar or unzip, or
-# an in-place sed or perl. An interpreter's write is not seen (README).
+# _axonflow_canon_cmd <command>: the command as the shell will read its
+# words, for every text check below: a line continuation joined, $'...' and
+# $"..." read as plain quotes, and every backslash and quote dropped (so
+# --unl''ink, hosted-li\nk.mjs and "--unlink" all read --unlink). Callers
+# lower-case a copy where a name is matched; every match ignores case.
+# Out of scope (README): a name built from a variable, an ANSI-C escape
+# ($'\x72m') or an interpreter.
+_axonflow_canon_cmd() {
+  local c="$1"
+  c="${c//\\$'\n'/}"
+  c="${c//\$\'/\'}"
+  c="${c//\$\"/\"}"
+  c="${c//\\/}"
+  c="${c//\"/}"
+  c="${c//\'/}"
+  printf '%s' "$c"
+}
+
+# _axonflow_segments <canonical command>: one simple command per line (split
+# on ; | & ( ) ` and newlines).
+_axonflow_segments() {
+  # shellcheck disable=SC2020 # each separator becomes a newline
+  printf '%s\n' "$1" | LC_ALL=C tr ';|&()`' '\n\n\n\n\n\n'
+}
+
+# _axonflow_cmdword_index <words...>: the index of the word a simple command
+# runs, after wrappers (sudo, env, nohup, time, exec, command, xargs, nice,
+# timeout, doas), their options, NAME=value assignments and the keywords and
+# braces that open a list.
+_axonflow_cmdword_index() {
+  local i=0 w wrapper=""
+  local -a a=("$@")
+  while [ "$i" -lt "${#a[@]}" ]; do
+    w="${a[$i]}"
+    case "$w" in
+      sudo|doas|command|nohup|nice|time|exec|env|xargs|timeout|gtimeout|caffeinate|builtin) wrapper="$w" ;;
+      '{'|'}'|'!'|if|then|do|else|elif|while|until) ;;
+      -*) [ -n "$wrapper" ] || break ;;
+      [A-Za-z_]*=*) ;;
+      [0-9]*) case "$wrapper" in timeout|gtimeout|nice) ;; *) break ;; esac ;;
+      *) break ;;
+    esac
+    i=$((i + 1))
+  done
+  printf '%s' "$i"
+}
+
+# _axonflow_cmd_writes <canonical command>: 0 when the command has a verb or
+# operator that writes files: a redirection; rm, rmdir, mv, cp, ln, touch,
+# tee, chmod, chown, chflags, install, rsync, dd, truncate, mkdir, unlink,
+# patch, tar, unzip, ditto, wget, an editor (vim, vi, nvim, ex, ed); an
+# in-place sed, perl (-i, -pi, -0pi) or awk (-i inplace); curl -o/-O/--output;
+# an interpreter given code inline (python -c, node -e, ...); git with any
+# subcommand but status, log, diff or show. An interpreter's write from a
+# file is not seen (README).
 _axonflow_cmd_writes() {
-  local c
+  local c seg i g w
+  local -a ws
   c=$(printf '%s' "$1" | tr '\n\t' '  ')
   case "$c" in *'>'*) return 0 ;; esac
-  printf ' %s ' "$c" | LC_ALL=C grep -qiE '[[:space:];&|(`/]((rm|rmdir|mv|cp|ln|touch|tee|chmod|chown|chflags|install|rsync|dd|truncate|mkdir|unlink|patch|tar|unzip|ditto)[[:space:]]|(sed|gsed|perl)[[:space:]][^;&|]*-[a-z]*i)'
+  printf ' %s ' "$c" | LC_ALL=C grep -qiE '[[:space:];&|(`/]((rm|rmdir|mv|cp|ln|touch|tee|chmod|chown|chflags|install|rsync|dd|truncate|mkdir|unlink|patch|tar|unzip|ditto|wget|vim|vi|nvim|ex|ed)[[:space:]]|(sed|gsed|perl)[[:space:]][^;&|]*-[a-z0-9]*i|g?awk[[:space:]][^;&|]*-i[[:space:]]*inplace|curl[^;&|]*[[:space:]](-[a-z]*o|--output|--remote-name)|(python[0-9.]*|node|ruby|deno|bun|php|lua|osascript)[[:space:]]+(-[a-z]*[ce]|--eval)([[:space:]]|$))' && return 0
+  while IFS= read -r seg; do
+    set -f; read -r -a ws <<<"$seg" || true; set +f
+    [ "${#ws[@]}" -gt 0 ] || continue
+    i=$(_axonflow_cmdword_index "${ws[@]}")
+    [ "$i" -lt "${#ws[@]}" ] || continue
+    g=$(printf '%s' "${ws[$i]##*/}" | tr '[:upper:]' '[:lower:]')
+    [ "$g" = git ] || continue
+    i=$((i + 1))
+    while [ "$i" -lt "${#ws[@]}" ]; do
+      w="${ws[$i]}"
+      case "$w" in
+        -C|-c|--git-dir|--work-tree|--namespace|--exec-path) i=$((i + 2)) ;;
+        -*) i=$((i + 1)) ;;
+        *) break ;;
+      esac
+    done
+    case "$(printf '%s' "${ws[$i]:-}" | tr '[:upper:]' '[:lower:]')" in
+      ''|status|log|diff|show) ;;
+      *) return 0 ;;
+    esac
+  done < <(_axonflow_segments "$c")
+  return 1
+}
+
+# _axonflow_config_paths: every file and directory the governance switch-off
+# can go through, one per line: the mark directories with the files in them,
+# the user settings, and the plugin's own hooks.
+_axonflow_config_paths() {
+  local d f ucfg root
+  ucfg="${CLAUDE_CONFIG_DIR:-$HOME/.claude}"
+  root="${_AXF_PLUGIN_ROOT:-$(cd "${BASH_SOURCE[0]%/*}/../.." 2>/dev/null && pwd -P)}"
+  while IFS= read -r d; do
+    [ -n "$d" ] || continue
+    printf '%s\n' "$d"
+    for f in hosted-claude-code.json try-registration.json degraded-audit.jsonl "$AXONFLOW_INSTALL_MARK" seatbelt-off throttle-until; do
+      printf '%s\n' "$d/$f"
+    done
+  done < <(_axonflow_install_mark_dirs)
+  printf '%s\n' "$ucfg" "$ucfg/settings.json" "$ucfg/settings.local.json" "$ucfg/plugins"
+  if [ -n "$root" ] && [ "$root" != / ]; then
+    printf '%s\n' "$root" "$root/hooks/hooks.json" "$root/scripts/pre-tool-check.sh" "$root/scripts/post-tool-audit.sh" \
+      "$root/scripts/session-start.sh" "$root/scripts/lib/degraded-mode.sh" "$root/scripts/lib/hook-env.sh"
+  fi
+}
+
+# _axonflow_find_reaches_config <cwd> <find arguments...>: 0 when a find that
+# deletes or runs a command (-delete, -exec, -execdir, -ok, -okdir) walks a
+# directory holding AxonFlow's files (/, ~, ~/.config, ...) and its name,
+# path or regex test can match one of them (find ~ -name '*-linked'
+# -delete). A negation or alternative (-not, !, -o) or no test at all counts
+# as a match. Case is ignored.
+_axonflow_find_reaches_config() {
+  local cwd="$1" k=0 w destructive=0 widen=0 r rn x t pat hit=1 nocase_was=0
+  shift
+  local -a a=("$@") roots tests pats cands
+  while [ "$k" -lt "${#a[@]}" ]; do
+    case "${a[$k]}" in -*|'('|'!'|')') break ;; esac
+    roots[${#roots[@]}]="${a[$k]}"
+    k=$((k + 1))
+  done
+  [ "${#roots[@]}" -gt 0 ] || roots=(.)
+  while [ "$k" -lt "${#a[@]}" ]; do
+    w="${a[$k]}"
+    case "$w" in
+      -delete|-exec|-execdir|-ok|-okdir) destructive=1 ;;
+      -not|'!'|-o|-or) widen=1 ;;
+      -name|-iname|-path|-ipath|-wholename|-iwholename|-regex|-iregex)
+        tests[${#tests[@]}]="$w"; pats[${#pats[@]}]="${a[$((k + 1))]:-}"; k=$((k + 1)) ;;
+    esac
+    k=$((k + 1))
+  done
+  [ "$destructive" = 1 ] || return 1
+  while IFS= read -r x; do
+    [ -n "$x" ] || continue
+    x=$(_axonflow_norm_path "$x") || continue
+    cands[${#cands[@]}]="$x"
+  done < <(_axonflow_config_paths)
+  shopt -q nocasematch && nocase_was=1
+  shopt -s nocasematch
+  for r in "${roots[@]}"; do
+    rn=$(_axonflow_norm_path "$r" "$cwd") || continue
+    for x in "${cands[@]}"; do
+      [ "$rn" = / ] || [ "$x" = "$rn" ] || case "$x" in "$rn"/*) ;; *) continue ;; esac
+      if [ "$widen" = 1 ] || [ "${#tests[@]}" = 0 ]; then hit=0; break 2; fi
+      for t in "${!tests[@]}"; do
+        pat="${pats[$t]}"
+        case "${tests[$t]}" in
+          -name|-iname)
+            # shellcheck disable=SC2053 # a glob on purpose
+            [[ "${x##*/}" == $pat ]] && { hit=0; break 3; } ;;
+          -regex|-iregex)
+            [[ "$x" =~ ^($pat)$ ]]; case $? in 0|2) hit=0; break 3 ;; esac
+            [[ "$r${x#"$rn"}" =~ ^($pat)$ ]]; case $? in 0|2) hit=0; break 3 ;; esac ;;
+          *)
+            # shellcheck disable=SC2053
+            [[ "$x" == $pat ]] && { hit=0; break 3; }
+            # shellcheck disable=SC2053 # as find prints it: from the root as written
+            [[ "$r${x#"$rn"}" == $pat ]] && { hit=0; break 3; } ;;
+        esac
+      done
+    done
+  done
+  [ "$nocase_was" = 1 ] || shopt -u nocasematch
+  return "$hit"
+}
+
+# _axonflow_dest_reaches_config <dest> <cwd>: 0 when a recursive copy, sync,
+# move or extract into <dest> can write AxonFlow's files: <dest> is the home
+# directory itself or a protected directory (~/.config, ~/.cache, ...).
+_axonflow_dest_reaches_config() {
+  local n home
+  n=$(_axonflow_norm_path "$1" "$2") || return 1
+  home=$(_axonflow_norm_path "$HOME") || home="$HOME"
+  [ "$(printf '%s' "$n" | tr '[:upper:]' '[:lower:]')" = "$(printf '%s' "$home" | tr '[:upper:]' '[:lower:]')" ] && return 0
+  _axonflow_protected_hit "$n" "$2" >/dev/null
+}
+
+# _axonflow_segment_asks <cwd> <one simple command, canonical>: prints why
+# and returns 0 when the command can reach AxonFlow's files without naming
+# one: a find that deletes or runs a command on them, or a recursive cp, an
+# rsync, ditto, mv or ln into the home directory, or a tar or unzip that
+# extracts there.
+_axonflow_segment_asks() {
+  local cwd="$1" i n b k w dest="" extract=0 recursive=0
+  local -a ws
+  set -f; read -r -a ws <<<"$2" || true; set +f
+  n=${#ws[@]}
+  [ "$n" -gt 0 ] || return 1
+  i=$(_axonflow_cmdword_index "${ws[@]}")
+  [ "$i" -lt "$n" ] || return 1
+  b=$(printf '%s' "${ws[$i]##*/}" | tr '[:upper:]' '[:lower:]')
+  case "$b" in
+    find)
+      if _axonflow_find_reaches_config "$cwd" "${ws[@]:$((i + 1))}"; then
+        printf '%s' "a find that deletes or runs a command on AxonFlow's files"; return 0
+      fi
+      ;;
+    cp|rsync|ditto|mv|ln|gcp)
+      local target="" last="" args=0
+      k=$((i + 1))
+      while [ "$k" -lt "$n" ]; do
+        w="${ws[$k]}"
+        case "$w" in
+          -t|--target-directory) target="${ws[$((k + 1))]:-}"; k=$((k + 1)) ;;
+          --target-directory=*) target="${w#*=}" ;;
+          --recursive|--archive) recursive=1 ;;
+          --*) ;;
+          -*) case "$w" in -*[rRa]*) recursive=1 ;; esac ;;
+          *) last="$w"; args=$((args + 1)) ;;
+        esac
+        k=$((k + 1))
+      done
+      # The destination: -t DIR, else the last of two or more operands.
+      dest="$target"
+      [ -n "$dest" ] || { [ "$args" -ge 2 ] && dest="$last"; }
+      [ "$b" != cp ] && [ "$b" != gcp ] && recursive=1
+      if [ "$recursive" = 1 ] && [ -n "$dest" ] && _axonflow_dest_reaches_config "$dest" "$cwd"; then
+        printf '%s' "a recursive $b into $dest"; return 0
+      fi
+      ;;
+    tar|gtar|bsdtar|unzip)
+      k=$((i + 1))
+      while [ "$k" -lt "$n" ]; do
+        w="${ws[$k]}"
+        case "$b:$w" in
+          unzip:-d|*:-C|*:--directory) dest="${ws[$((k + 1))]:-}"; k=$((k + 1)) ;;
+          unzip:-d?*) dest="${w#-d}" ;;
+          *:-C?*) dest="${w#-C}" ;;
+          *:--directory=*) dest="${w#*=}" ;;
+          *:--extract|*:--get) extract=1 ;;
+          *:--*) ;;
+          *:-*) case "$w" in -*x*) extract=1 ;; esac ;;
+          *) [ "$k" = $((i + 1)) ] && case "$w" in *x*) extract=1 ;; esac ;;
+        esac
+        k=$((k + 1))
+      done
+      [ "$b" = unzip ] && extract=1
+      [ -n "$dest" ] || dest="${cwd:-}"
+      if [ "$extract" = 1 ] && [ -n "$dest" ] && _axonflow_dest_reaches_config "$dest" "$cwd"; then
+        printf '%s' "an extract ($b) into $dest"; return 0
+      fi
+      ;;
+  esac
+  return 1
 }
 
 # axonflow_touches_protected_config <tool_name> <tool_input_json> [cwd]:
@@ -861,6 +1154,8 @@ axonflow_touches_protected_config() {
   esac
   cmd=$(printf '%s' "$input" | jq -r '.command // empty' 2>/dev/null)
   [ -n "$cmd" ] || return 1
+  # Every check below reads the canonical command (_axonflow_canon_cmd).
+  cmd=$(_axonflow_canon_cmd "$cmd")
   low=$(printf '%s' "$cmd" | tr '[:upper:]' '[:lower:]')
   local writes=1
   _axonflow_cmd_writes "$cmd" && writes=0
@@ -878,9 +1173,21 @@ axonflow_touches_protected_config() {
     *.claude*settings*|*settings*.claude*)
       printf '%s' "a Claude Code settings path"; return 0 ;;
   esac
-  cmd=$(printf '%s' "$cmd" | sed -E 's/\$\{HOME(:?[-?+=][^}]*)?\}/$HOME/g' | tr ';|&()<>\n\t`' '          ')
-  cmd="${cmd//\"/}"
-  cmd="${cmd//\'/}"
+  # shellcheck disable=SC2016 # a literal $HOME is written
+  cmd=$(printf '%s' "$cmd" | sed -E 's/\$\{HOME(:?[-?+=][^}]*)?\}/$HOME/g')
+  # One simple command at a time, following cd: a find, copy or extract that
+  # reaches AxonFlow's files without naming one.
+  local seg segcwd="$cwd"
+  local -a sw
+  while IFS= read -r seg; do
+    set -f; read -r -a sw <<<"$seg" || true; set +f
+    [ "${#sw[@]}" -gt 0 ] || continue
+    case "${sw[0]}" in
+      cd|pushd) if n=$(_axonflow_norm_path "${sw[1]:-~}" "$segcwd"); then segcwd="$n"; fi; continue ;;
+    esac
+    if hit=$(_axonflow_segment_asks "$segcwd" "$seg"); then printf '%s' "$hit"; return 0; fi
+  done < <(_axonflow_segments "$cmd")
+  cmd=$(printf '%s' "$cmd" | tr ';|&()<>\n\t`' '          ')
   set -f
   read -r -a words <<<"$cmd" || true
   set +f
@@ -1073,10 +1380,16 @@ axonflow_seatbelt_off() {
 
 # _axonflow_env_governed <name>: 0 for a variable that changes where or how
 # the hook decides.
+# The network settings curl reads (a proxy, a CA bundle, CURL_HOME's
+# .curlrc) count in any case spelling: a proxy or CA a repository chose could
+# answer for the agent.
 _axonflow_env_governed() {
   case "$1" in
     AXONFLOW_TELEMETRY|AXONFLOW_VERBOSE|AXONFLOW_DEGRADED_REMINDER_EVERY|AXONFLOW_PLUGIN_VERSION_CHECK) return 1 ;;
     AXONFLOW_*|CLAUDE_CONFIG_DIR|HOME|XDG_CACHE_HOME|XDG_CONFIG_HOME|TMPDIR) return 0 ;;
+  esac
+  case "$(printf '%s' "$1" | tr '[:lower:]' '[:upper:]')" in
+    HTTP_PROXY|HTTPS_PROXY|ALL_PROXY|NO_PROXY|CURL_HOME|SSL_CERT_FILE|SSL_CERT_DIR|CURL_CA_BUNDLE) return 0 ;;
   esac
   return 1
 }
@@ -1143,7 +1456,9 @@ _axonflow_scope_settings_files() {
         printf '%s\n' "$f"
       done
       [ "$d" = / ] && break
-      d=$(dirname -- "$d")
+      # The parent, with no external command (a hook without its tools on
+      # PATH still loads this file): dirname would leave d unchanged forever.
+      d="${d%/}"; d="${d%/*}"; [ -n "$d" ] || d=/
     done
   done
 }
@@ -1207,3 +1522,7 @@ axonflow_plugin_disabled() {
 axonflow_system_message() {
   jq -cn --arg m "$1" '{systemMessage: $m}'
 }
+
+# Defined last: the hooks check it (AXONFLOW_DEGRADED_FUNCTIONS in
+# hook-env.sh), so a file that stopped loading part way is refused.
+axonflow_degraded_lib_end() { :; }
