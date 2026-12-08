@@ -150,6 +150,49 @@ _axonflow_protected_target() {
   return 1
 }
 
+# _axonflow_in_cwd_protected <word>: 0 when a relative word (., .., ../..,
+# *, ./*, $PWD, ${PWD}/x ...) names a protected directory from the directory
+# the command is known to run in (_AXONFLOW_CWD, absolute: set by a cd
+# earlier in the command). Sets _AXF_NP to that path. 1 when the directory is
+# not known, or the word is not relative (_axonflow_protected_target reads
+# those). No subshell.
+_axonflow_in_cwd_protected() {
+  local w="$1"
+  [ -n "${_AXONFLOW_CWD:-}" ] || return 1
+  # shellcheck disable=SC2016 # literal $PWD is matched
+  case "$w" in
+    '$PWD'|'${PWD}') w="." ;;
+    '$PWD/'*) w="./${w#\$PWD/}" ;;
+    '${PWD}/'*) w="./${w#\$\{PWD\}/}" ;;
+    ''|/*|'~'*|'$'*|-*|__AXF_SUB__*) return 1 ;;
+  esac
+  _axonflow_norm_path_v "$w" "$_AXONFLOW_CWD" || return 1
+  _axonflow_protected_target "$_AXF_NP"
+}
+
+# _axonflow_cd_v <arg>: follows `cd <arg>` (a bare cd goes home): sets
+# _AXONFLOW_CWD to the absolute directory, and _AXONFLOW_CWD_SHOWN to it as
+# written (~, /Users, ~/x) for the reason. A directory that cannot be known
+# (cd -, a variable, a relative path from an unknown directory, an option)
+# clears both.
+_axonflow_cd_v() {
+  local dir="$1"
+  # shellcheck disable=SC2016 # literal $PWD and $HOME are matched
+  case "$dir" in
+    ''|'~') dir="~" ;;
+    '$PWD'|'${PWD}') return 0 ;;
+    -*|__AXF_SUB__*) _AXONFLOW_CWD=""; _AXONFLOW_CWD_SHOWN=""; return 0 ;;
+    '$HOME'|'$HOME/'*|'${HOME}'|'${HOME}/'*) ;;
+    '$'*) _AXONFLOW_CWD=""; _AXONFLOW_CWD_SHOWN=""; return 0 ;;
+  esac
+  if [ -n "${HOME:-}" ] && _axonflow_norm_path_v "$dir" "${_AXONFLOW_CWD:-}"; then
+    case "$dir" in /*|'~'*|'$'*) _AXONFLOW_CWD_SHOWN="$dir" ;; *) _AXONFLOW_CWD_SHOWN="$_AXF_NP" ;; esac
+    _AXONFLOW_CWD="$_AXF_NP"
+  else
+    _AXONFLOW_CWD=""; _AXONFLOW_CWD_SHOWN=""
+  fi
+}
+
 # _axonflow_catastrophic_segment <depth> <segment>: prints a reason and
 # returns 0 when one simple command (no ; | & separators) is catastrophic.
 _axonflow_catastrophic_segment() {
@@ -206,7 +249,8 @@ _axonflow_catastrophic_segment() {
   case "${words[$i]}" in __AXF_SUB__*|\$*) base="rm" ;; esac
   case "$base" in
     bash|sh|ash|zsh|dash|ksh|mksh|rbash|csh|tcsh|fish|su|eval)
-      [ "$depth" -lt 3 ] || return 1
+      # Nested deeper than the checks read: asked, never allowed.
+      if [ "$depth" -ge 3 ]; then printf '%s' "$AXONFLOW_SLOW_RULE"; return 0; fi
       if [ "$base" = eval ]; then
         rest="${words[*]:$((i + 1))}"
       else
@@ -229,7 +273,7 @@ _axonflow_catastrophic_segment() {
     rm|chmod|chown|chgrp)
       recursive=0; target=""
       case " ${words[*]} " in *" --no-preserve-root "*) [ "$base" = rm ] && { printf '%s' "rm --no-preserve-root"; return 0; } ;; esac
-      local opts=1 k=$((i + 1))
+      local opts=1 k=$((i + 1)) operand=0
       while [ "$k" -lt "$n" ]; do
         w="${words[$k]}"
         if [ "$opts" = 1 ] && [ "$w" = "--" ]; then opts=0
@@ -237,12 +281,17 @@ _axonflow_catastrophic_segment() {
           case "$w" in --recursive|--no-preserve-root) recursive=1 ;; esac
         elif [ "$opts" = 1 ] && [[ "$w" == -* ]] && [ "$w" != "-" ]; then
           case "$w" in -*[rR]*) recursive=1 ;; esac
-        elif _axonflow_protected_target "$w"; then
-          # Taking ownership of Homebrew's prefix is its documented fix, not damage.
-          case "$base:${w%/}" in chown:/usr/local|chgrp:/usr/local|chown:/opt/homebrew|chgrp:/opt/homebrew) ;; *) target="$w" ;; esac
-        elif [ -n "${_AXONFLOW_CD_PROTECTED:-}" ]; then
-          # After `cd <protected dir>`, *, . and ./* name that directory.
-          case "$w" in '*'|.|./|'./*'|'.*') target="$w (in $_AXONFLOW_CD_PROTECTED)" ;; esac
+        else
+          operand=$((operand + 1))
+          if _axonflow_protected_target "$w"; then
+            # Taking ownership of Homebrew's prefix is its documented fix, not damage.
+            case "$base:${w%/}" in chown:/usr/local|chgrp:/usr/local|chown:/opt/homebrew|chgrp:/opt/homebrew) ;; *) target="$w" ;; esac
+          elif { [ "$base" = rm ] || [ "$operand" -gt 1 ]; } && _axonflow_in_cwd_protected "$w"; then
+            # After a cd, a relative target (., .., *, $PWD) is read from
+            # that directory. chmod/chown/chgrp's first operand is the mode
+            # or owner, not a path.
+            case "$base:${_AXF_NP%/}" in chown:/usr/local|chgrp:/usr/local|chown:/opt/homebrew|chgrp:/opt/homebrew) ;; *) target="$w (in $_AXONFLOW_CWD_SHOWN)" ;; esac
+          fi
         fi
         k=$((k + 1))
       done
@@ -270,6 +319,10 @@ _axonflow_catastrophic_segment() {
         printf '%s' "an rsync --delete into $last"
         return 0
       fi
+      if [ "$del" = 1 ] && [ -n "$last" ] && _axonflow_in_cwd_protected "$last"; then
+        printf '%s' "an rsync --delete into $last (in $_AXONFLOW_CWD_SHOWN)"
+        return 0
+      fi
       ;;
     mkfs|mkfs.*|newfs|newfs_*|mke2fs|mkswap|wipefs|fdisk|sfdisk|gdisk|parted)
       printf '%s' "a disk or filesystem format ($base)"
@@ -293,7 +346,7 @@ _axonflow_catastrophic_segment() {
       local k=$((i + 1))
       while [ "$k" -lt "$n" ]; do
         case "${words[$k]}" in
-          of=/dev/disk*|of=/dev/rdisk*|of=/dev/sd*|of=/dev/hd*|of=/dev/nvme*|of=/dev/xvd*|of=/dev/vd*|of=/dev/mmcblk*)
+          of=/dev/disk*|of=/dev/rdisk*|of=/dev/sd*|of=/dev/hd*|of=/dev/nvme*|of=/dev/xvd*|of=/dev/vd*|of=/dev/mmcblk*|of=/dev/mapper/*|of=/dev/dm-*)
             printf '%s' "a raw write to a disk device (${words[$k]})"
             return 0
             ;;
@@ -310,7 +363,12 @@ _axonflow_catastrophic_segment() {
           -delete) destructive=1 ;;
           -exec|-execdir|-ok|-okdir) case "${words[$((k + 1))]:-}" in rm|*/rm|shred|*/shred) destructive=1 ;; esac ;;
           -*) ;;
-          *) [ -z "$root_hit" ] && _axonflow_protected_target "$w" && root_hit="$w" ;;
+          *)
+            if [ -z "$root_hit" ]; then
+              if _axonflow_protected_target "$w"; then root_hit="$w"
+              elif _axonflow_in_cwd_protected "$w"; then root_hit="$w (in $_AXONFLOW_CWD_SHOWN)"; fi
+            fi
+            ;;
         esac
         k=$((k + 1))
       done
@@ -384,11 +442,17 @@ _axonflow_lists_protected() {
       if [ "$b" = find ]; then
         _axonflow_find_filtered "${words[@]:1}" && return 0
       fi
+      local nop=0
       for ((k = 1; k < ${#words[@]}; k++)); do
         w="${words[$k]}"
         case "$w" in -*) continue ;; esac
+        nop=$((nop + 1))
         if _axonflow_protected_target "$w"; then printf '%s' "$w"; return 0; fi
+        # After a cd, a relative operand (., *, $PWD) lists that directory.
+        if _axonflow_in_cwd_protected "$w"; then printf '%s' "$w (in $_AXONFLOW_CWD_SHOWN)"; return 0; fi
       done
+      # A bare ls lists the directory it runs in.
+      if [ "$b" = ls ] && [ "$nop" = 0 ] && _axonflow_in_cwd_protected .; then printf '%s' ". (in $_AXONFLOW_CWD_SHOWN)"; return 0; fi
       ;;
   esac
   return 0
@@ -687,11 +751,112 @@ _axonflow_drop_data_heredocs() {
   }'
 }
 
+# ${HOME} with any parameter operator names the home directory for the
+# checks: :- := :? :+ - = ? + % %% # ## / // ^ ^^ , ,, @P @E @L ..., an index
+# ([0], [@]) and the :offset substring (${HOME:0}), zsh's :h :a ... modifiers
+# included; so does an unbraced zsh modifier ($HOME:h). sed -E, "!" as the
+# delimiter because "/" and "@" are operators.
+# shellcheck disable=SC2016 # sed writes a literal $HOME
+_AXF_HOME_PARAM_SED='s!\$\{HOME(:[^}]*|[-?+=%#/^,@[][^}]*)?\}!$HOME!g;s!\$HOME:[A-Za-z]+!$HOME!g'
+# $(pwd), `pwd` (with -L or -P) and ~+ name the directory the shell is in:
+# written as $PWD for the seatbelt, which reads $PWD from a cd it followed.
+# shellcheck disable=SC2016 # sed writes a literal $PWD
+_AXF_PWD_SED='s!\$\([[:blank:]]*pwd([[:blank:]]+-[LP])?[[:blank:]]*\)!$PWD!g;s!`[[:blank:]]*pwd([[:blank:]]+-[LP])?[[:blank:]]*`!$PWD!g;s!(^|[[:blank:];&|(=])~\+(/|[[:blank:];&|)]|$)!\1$PWD\2!g'
+
+# _axonflow_fork_bomb: stdin is a command. Prints B when it defines a
+# function (f(){ ...; }, f() ( ... ), function f { ...; }) whose body runs
+# the function at least twice with a | or & in it, and then calls it: a fork
+# bomb under any name. f() { echo hi; }; f, f(){ f; f; }; f and a definition
+# never called are not. Prints S when the command defines more than 512
+# functions, or nests them so that the bodies read pass 4 times its length:
+# more than it reads in time (the caller asks). Quotes are not
+# read: a bomb in an echo string counts, as the caller's `:(){` check does.
+# Linear: the command is split into characters once, and each word is cut
+# out with one substr.
+_axonflow_fork_bomb() {
+  LC_ALL=C awk 'BEGIN { RS = "\001" }
+  { s = (NR > 1 ? s "\001" : "") $0 }
+  END {
+    # Quotes and backslashes only group: "f", \047f\047 and \f run f. Inside a
+    # body, $FUNCNAME (${FUNCNAME}, ${FUNCNAME[0]}) runs the function itself.
+    gsub(/[\042\047\\]/, "", s); gsub(/\$\{FUNCNAME(\[0\])?\}/, "$FUNCNAME", s)
+    n = split(s, C, ""); D = " \t\n\r;&|(){}!"; L = " \t\n\r;&|(!{"; R = " \t\n\r;&|)}"
+    # The last place each word stands as a command word: after start or one
+    # of L, before the end or one of R.
+    ws = 0
+    for (i = 1; i <= n + 1; i++) {
+      c = (i <= n ? C[i] : "")
+      if (i > n || index(D, c) > 0) {
+        if (ws > 0) {
+          pc = (ws > 1 ? C[ws - 1] : "")
+          if ((pc == "" || index(L, pc) > 0) && (c == "" || index(R, c) > 0)) LAST[substr(s, ws, i - ws)] = ws
+          ws = 0
+        }
+      } else if (ws == 0) ws = i
+    }
+    heads = 0; work = 0
+    for (i = 1; i <= n; i++) {
+      name = ""; k = 0
+      if (C[i] == "(") {
+        # name() or name ()
+        j = i + 1; while (j <= n && (C[j] == " " || C[j] == "\t")) j++
+        if (j > n || C[j] != ")") continue
+        e = i - 1; while (e >= 1 && (C[e] == " " || C[e] == "\t")) e--
+        b = e; while (b >= 1 && index(D, C[b]) == 0) b--
+        if (b == e) continue
+        if (b >= 1 && index(" \t\n\r;&|(", C[b]) == 0) continue
+        name = substr(s, b + 1, e - b); k = j + 1
+      } else if (C[i] == "f" && (i == 1 || index(D, C[i - 1]) > 0) && substr(s, i, 9) ~ /^function[ \t]$/) {
+        # function name [()]
+        j = i + 9; while (j <= n && (C[j] == " " || C[j] == "\t")) j++
+        b = j; while (j <= n && index(D, C[j]) == 0) j++
+        if (j == b) continue
+        name = substr(s, b, j - b)
+        k = j; while (k <= n && (C[k] == " " || C[k] == "\t")) k++
+        if (k <= n && C[k] == "(") {
+          m = k + 1; while (m <= n && (C[m] == " " || C[m] == "\t")) m++
+          if (m <= n && C[m] == ")") k = m + 1
+        }
+      } else continue
+      if (name !~ /^[A-Za-z_.:][A-Za-z0-9_.:-]*$/) continue
+      while (k <= n && (C[k] == " " || C[k] == "\t" || C[k] == "\n")) k++
+      if (k > n || (C[k] != "{" && C[k] != "(")) continue
+      if (++heads > 512) { printf "S"; exit }
+      op = C[k]; cl = (op == "{" ? "}" : ")")
+      # The body, balanced on its own kind of bracket; the self-calls in it.
+      d = 1; pipe = 0; calls = 0; ws = 0; nl = length(name)
+      for (m = k + 1; m <= n; m++) {
+        if (++work > 4 * n + 4096) { printf "S"; exit }
+        c = C[m]
+        if (index(D, c) > 0) {
+          if (ws > 0) {
+            pc = C[ws - 1]
+            if (index(L, pc) > 0 && index(R, c) > 0 && ((m - ws == nl && substr(s, ws, nl) == name) || (m - ws == 9 && substr(s, ws, 9) == "$FUNCNAME"))) calls++
+            ws = 0
+          }
+          # A pipe or a background &; || and && run one after the other,
+          # and &> >& <& are redirections.
+          if (c == "|" && C[m - 1] != "|" && C[m + 1] != "|") pipe = 1
+          if (c == "&" && C[m - 1] != "&" && C[m + 1] != "&" && C[m - 1] != ">" && C[m - 1] != "<" && C[m + 1] != ">") pipe = 1
+          if (c == op) d++
+          else if (c == cl && --d == 0) break
+        } else if (ws == 0) ws = m
+      }
+      if (m > n) continue
+      if (pipe && calls >= 2 && (name in LAST) && LAST[name] > m) { printf "B"; exit }
+    }
+  }'
+}
+
 # The words that make a segment worth reading in the seatbelt: a program it
 # denies, a shell, or a wrapper that runs one (see _axonflow_catastrophic_segment).
 _AXF_SEATBELT_WORDS='[[:space:]/!(]((sudo|doas|command|nohup|nice|time|exec|builtin|env|xargs|caffeinate|timeout|gtimeout|coproc|watch|busybox|arch|setsid|stdbuf|rm|chmod|chown|chgrp|rsync|dd|find|diskutil|bash|sh|ash|zsh|dash|ksh|mksh|rbash|csh|tcsh|fish|su|eval|mkswap|wipefs|fdisk|sfdisk|gdisk|parted|mke2fs)[[:space:]]|(mkfs|newfs))'
 _axonflow_catastrophic_reason_depth() {
-  local depth="$1" cmd="$2" squeezed seg first arg k
+  local depth="$1" cmd="$2" squeezed seg first arg k fb
+  # The directory a cd earlier in the command went to (_axonflow_cd_v): a
+  # nested shell starts in its caller's, and its own cd does not leak back.
+  local _AXONFLOW_CWD="${_AXONFLOW_CWD:-}" _AXONFLOW_CWD_SHOWN="${_AXONFLOW_CWD_SHOWN:-}"
+  [ "$depth" != 0 ] || { _AXONFLOW_CWD=""; _AXONFLOW_CWD_SHOWN=""; }
   # Past the config check's size budget, the hook asks (AXONFLOW_SLOW_RULE).
   if [ "${#cmd}" -gt "$AXONFLOW_CHECK_MAX_BYTES" ]; then printf '%s' "$AXONFLOW_SLOW_RULE"; return 0; fi
   if [ "$depth" = 0 ] && _axonflow_size_over "$cmd" >/dev/null; then printf '%s' "$AXONFLOW_SLOW_RULE"; return 0; fi
@@ -701,13 +866,36 @@ _axonflow_catastrophic_reason_depth() {
   case "$squeezed" in
     *':(){:|:&};:'*|*':(){:|:};:'*) printf '%s' "a fork bomb"; return 0 ;;
   esac
-  if printf '%s' "$cmd" | LC_ALL=C grep -Eq '>[[:space:]]*/dev/(r?disk[0-9]|sd[a-z]|hd[a-z]|nvme[0-9]|xvd[a-z]|vd[a-z]|mmcblk[0-9])'; then
+  # A fork bomb under any name (f(){ f|f& };f, function f { f|f& }; f).
+  case "$cmd" in
+    *[\|\&]*)
+      if [[ "$cmd" == *function* || "$cmd" =~ \([[:blank:]]*\) ]]; then
+        fb=$(printf '%s' "$cmd" | _axonflow_fork_bomb)
+        case "$fb" in
+          B) printf '%s' "a fork bomb"; return 0 ;;
+          S) printf '%s' "$AXONFLOW_SLOW_RULE"; return 0 ;;
+        esac
+      fi
+      ;;
+  esac
+  if printf '%s' "$cmd" | LC_ALL=C grep -Eq '>[|]?[[:space:]]*/dev/(r?disk[0-9]|sd[a-z]|hd[a-z]|nvme[0-9]|xvd[a-z]|vd[a-z]|mmcblk[0-9]|mapper/|dm-)'; then
     printf '%s' "a raw write to a disk device"
     return 0
   fi
-  # ${HOME}, ${HOME:?}, ${HOME:-x} ... all name the home directory: write them
-  # as $HOME before the split below cuts the braces apart.
-  cmd=$(printf '%s' "$cmd" | sed -E 's/\$\{HOME(:?[-?+=][^}]*)?\}/$HOME/g')
+  # ${HOME}, ${HOME:?}, ${HOME:-x}, ${HOME%/}, ${HOME:0} ... all name the home
+  # directory: write them as $HOME before the split below cuts the braces apart.
+  cmd=$(printf '%s' "$cmd" | sed -E -e "$_AXF_HOME_PARAM_SED" -e "$_AXF_PWD_SED")
+  # At the very end, a backslash escapes nothing and the shell drops it
+  # (rm -rf ~\ runs rm -rf ~): drop one when the run at the end is odd.
+  # (${cmd##*[!\\]} is quadratic in bash 3.2 on a long run: one awk pass.)
+  case "$cmd" in
+    *\\)
+      if [ "$(printf '%s' "$cmd" | LC_ALL=C awk 'BEGIN { RS = "\001" } { s = (NR > 1 ? s "\001" : "") $0 }
+        END { n = split(s, C, ""); k = 0; while (k < n && C[n - k] == "\\") k++; printf "%d", k % 2 }')" = 1 ]; then
+        cmd="${cmd%\\}"
+      fi
+      ;;
+  esac
   # Expand brace lists the way the shell will (~/{tmp,cache} is ~/tmp
   # ~/cache; ~/{,x} includes ~/ itself), so a { } list is not read as a group.
   local bover=0
@@ -721,7 +909,6 @@ _axonflow_catastrophic_reason_depth() {
   # One simple command per line (see the awk below). So
   # `git commit -m "x; rm -rf ~"` stays one command, and a here-doc body is
   # not read as commands.
-  _AXONFLOW_CD_PROTECTED=""
   _AXONFLOW_PIPE_SEG=""
   local lw uq
   while IFS= read -r seg; do
@@ -745,13 +932,24 @@ _axonflow_catastrophic_reason_depth() {
       [Ee][Cc][Hh][Oo]|[Pp][Rr][Ii][Nn][Tt][Ff]|[Ll][Ss]|[Ff][Ii][Nn][Dd]) _AXONFLOW_PIPE_SEG="$seg" ;;
       *) _AXONFLOW_PIPE_SEG="" ;;
     esac
-    # Track `cd <protected>` (a bare cd goes home) for a later rm -rf *.
+    # Follow cd (a bare cd goes home) for a later relative target: rm -rf .., $PWD, *.
     case "$first" in \\*) first="${first:1}" ;; esac
     case "$first" in
       cd|pushd)
-        if [ -z "$arg" ] || _axonflow_protected_target "$arg"; then _AXONFLOW_CD_PROTECTED="${arg:-~}"
-        else _AXONFLOW_CD_PROTECTED=""; fi
+        # Options are not the directory: cd -P ~, cd -- ~ (cd - is).
+        case "$arg" in
+          -?*)
+            local -a cw; local ci=1
+            read -r -a cw <<<"$uq"
+            while [ "$ci" -lt "${#cw[@]}" ]; do
+              case "${cw[$ci]}" in --) ci=$((ci + 1)); break ;; -[LPe@]*) ci=$((ci + 1)) ;; *) break ;; esac
+            done
+            arg="${cw[$ci]:-}"
+            ;;
+        esac
+        _axonflow_cd_v "$arg"
         ;;
+      popd) _AXONFLOW_CWD=""; _AXONFLOW_CWD_SHOWN="" ;;
     esac
   done <<EOF
 $(printf '%s\n' "$cmd" | LC_ALL=C awk '
@@ -1944,8 +2142,7 @@ axonflow_touches_protected_config() {
     *.claude*settings*|*settings*.claude*)
       printf '%s' "a Claude Code settings path"; return 0 ;;
   esac
-  # shellcheck disable=SC2016 # a literal $HOME is written
-  cmd=$(printf '%s' "$cmd" | sed -E 's/\$\{HOME(:?[-?+=][^}]*)?\}/$HOME/g')
+  cmd=$(printf '%s' "$cmd" | sed -E "$_AXF_HOME_PARAM_SED")
   # One simple command at a time, following cd: a find, copy or extract that
   # reaches AxonFlow's files without naming one.
   # A find whose list a later xargs acts on (find ~ -name x | xargs rm)
