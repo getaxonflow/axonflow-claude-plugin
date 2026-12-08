@@ -1358,6 +1358,116 @@ for c in "$(printf "cat <<'A{B,C}' > n.md\nA{B,C}\nrm -rf ~/.config/axonflow\nAB
   [ "$(cwdec proj "$c")" = ask ] && pass "config check reads it as code: $(printf '%s' "$c" | tr '\n' '~')" || fail "config check misses: $(printf '%s' "$c" | tr '\n' '~')"
 done
 
+echo "--- #165: nesting, a trailing backslash, \${HOME} operators, named fork bombs, device-mapper, relative targets after cd ---"
+# Classified only (the library, with jq and without): nothing here runs.
+sb165() { # <command>: the seatbelt's reason, empty when allowed; both readers must agree
+  local a b
+  a=$(HOME="$HOME_FOR_LIB" bash -c '. "$1"; axonflow_catastrophic_reason Bash "$(jq -cn --arg c "$2" "{command: \$c}")"' _ "$LIB" "$1")
+  b=$(HOME="$HOME_FOR_LIB" bash -c '. "$1"; axonflow_catastrophic_reason_nojq "$(jq -cn --arg c "$2" "{tool_name: \"Bash\", tool_input: {command: \$c}}")"' _ "$LIB" "$1")
+  [ "$a" = "$b" ] || { printf 'READERS DIFFER: jq=%s nojq=%s' "$a" "$b"; return; }
+  printf '%s' "$a"
+}
+want165() { # <expected reason> <command>
+  local r; r=$(sb165 "$2")
+  [ "$r" = "$1" ] && pass "#165: $(printf '%s' "$2" | tr '\n' '~') -> ${r:-allowed}" || fail "#165: $(printf '%s' "$2" | tr '\n' '~'): got '${r}', want '${1}'"
+}
+# B3: nested past the depth the checks read is asked, never allowed.
+want165 __AXF_SLOW__ 'sh -c sh -c sh -c sh -c rm -rf ~'
+want165 __AXF_SLOW__ 'sh -c sh -c sh -c sh -c echo hi'
+want165 __AXF_SLOW__ "bash -c \"bash -c 'bash -c \\\"bash -c rm\\\\ -rf\\\\ ~\\\"'\""
+want165 __AXF_SLOW__ 'eval eval eval eval rm -rf ~'
+want165 "a recursive rm of ~" 'sh -c sh -c rm -rf ~'
+want165 "a recursive rm of ~" 'sh -c sh -c sh -c rm -rf ~'
+want165 "" 'sh -c sh -c echo hi'
+# B4: a backslash at the very end escapes nothing; the shell drops it.
+want165 "a recursive rm of ~" 'rm -rf ~\'
+want165 "a recursive rm of /" 'rm -rf /\'
+want165 "a recursive rm of ~" "bash -c 'rm -rf ~\\'"
+want165 "a recursive rm of ~" 'rm -rf ~ \'
+want165 "" 'rm -rf ~\\\'   # an even run escapes a backslash: the word ~\ is a file
+want165 "" 'echo done\\'
+want165 "" 'rm -rf ~/x\'
+# B5: ${HOME} with any parameter operator, and the :offset substring.
+for hp in '${HOME%/}' '${HOME%%/}' '${HOME#x}' '${HOME##x}' '${HOME/x/y}' '${HOME//x/y}' '${HOME^}' '${HOME^^}' '${HOME,}' '${HOME,,}' \
+          '${HOME:0}' '${HOME:0:200}' '${HOME: -50}' '${HOME:(0)}' '${HOME:h}' '${HOME:-x}' '${HOME:?}'; do
+  want165 'a recursive rm of $HOME' "rm -rf $hp"
+done
+want165 'a recursive rm of $HOME/' 'rm -rf ${HOME%/}/'
+want165 "" 'rm -rf ${HOMEDIR}'
+want165 "" 'rm -rf ${HOME%/}/proj/build'
+# B6: a fork bomb under any name: a function, in either form, whose body runs
+# itself twice with a | or &, then called.
+for c in 'f(){ f|f& };f' 'function f { f|f& }; f' 'x(){ x & x; }; x' 'bomb() { bomb | bomb & }; bomb' \
+         'f() ( f | f & ); f' 'f(){ { f|f& }; }; f' 'f(){ if true; then f|f& fi; }; f' 'function f ( f & f ); f' \
+         'f(){ { true; }; f|f& }; f' 'f() ( (true); f | f & ); f' 'function f() { f|f& }; f' "$(printf 'f(){\n f|f&\n}\nf')" \
+         ':(){ :|:& };:' 'a.b(){ a.b|a.b& }; a.b' 'sh -c "g(){ g|g& }; g"'; do
+  want165 "a fork bomb" "$c"
+done
+for c in 'f() { echo hi; }; f' 'f(){ f; }; f' 'g(){ ls | wc -l & }; g' 'f(){ f|f& }' 'f(){ f; f; }; f' 'f(){ f | cat; }; f' \
+         'f() ( echo hi ); f' 'f(){ { echo a | cat & }; }; f' 'f(){ { f; }; }; f' 'f(){ f|f& }; ff' 'f(){ f|f& }; echo f()'; do
+  want165 "" "$c"
+done
+# B7: device-mapper devices, for dd of= and a redirect.
+want165 "a raw write to a disk device (of=/dev/mapper/root)" 'dd if=/dev/zero of=/dev/mapper/root'
+want165 "a raw write to a disk device (of=/dev/dm-0)" 'dd if=x.img of=/dev/dm-0'
+want165 "a raw write to a disk device" 'cat /dev/zero > /dev/dm-1'
+want165 "a raw write to a disk device" 'cat x > /dev/mapper/vg-root'
+want165 "" 'dd if=/dev/zero of=./mapper.img bs=1m count=1'
+want165 "" 'cat x > ./dm-1.log'
+# A relative target after cd: .., ../.., $PWD, *, . and find's roots are
+# read from the directory the cd went to.
+want165 "a recursive rm of .. (in ~/x)" 'cd ~/x && rm -rf ..'
+want165 'a recursive rm of $PWD (in ~)' 'cd ~; rm -rf $PWD'
+want165 'a recursive rm of ${PWD}/ (in ~)' 'cd ~ && rm -rf ${PWD}/'
+want165 "a find that deletes under . (in ~)" "cd ~ && find . -not -name '*.pyc' -delete"
+want165 "a find that deletes under . (in ~)" "cd ~ && find . -name '*.pyc' -o -name '*.pyo' -delete"
+want165 "a recursive rm of * (in /)" 'cd /; rm -rf *'
+want165 "a recursive rm of ../.. (in ~/a/b)" 'cd ~/a/b; rm -rf ../..'
+want165 "a recursive rm of .. (in ~/proj)" 'cd ~/proj && rm -rf build ..'
+want165 "a recursive chmod of .. (in ~/x)" 'cd ~/x && chmod -R 777 ..'
+want165 "an rsync --delete into . (in ~)" 'cd ~ && rsync -a --delete empty/ .'
+want165 "a recursive rm of someone (in /Users)" 'cd /Users && rm -rf someone'
+want165 "a recursive rm of . (in ~) (through xargs)" 'cd ~ && ls | xargs rm -rf'
+want165 "a recursive rm of * (in ~) (through xargs)" 'cd ~ && echo * | xargs rm -rf'
+want165 "a recursive rm of . (in ~)" 'cd /tmp && cd ~ && rm -rf .'
+want165 "a recursive rm of . (in ~)" "cd ~ && bash -c 'rm -rf .'"
+want165 "a recursive rm of .. (in $HOME_FOR_LIB/proj)" 'cd ~ && (cd proj && rm -rf ..)'
+want165 "a recursive rm of .. (in $HOME_FOR_LIB/x)" 'cd ~ && cd x && rm -rf ..'
+want165 "a recursive rm of * (in ~)" 'cd ~ && rm -rf *'
+want165 "a recursive rm of . (in ~)" 'cd && rm -rf .'
+for c in 'cd /tmp/build && rm -rf ../dist' 'cd /tmp/x/y && rm -rf ..' 'cd ~/proj && rm -rf node_modules' 'cd ~/proj && rm -rf ./build *.log' \
+         'cd proj && rm -rf ..' 'rm -rf ..' "cd ~ && find . -name '*.pyc' -delete" 'cd ~/proj && find . -delete' 'cd ~/proj && rm -rf *' \
+         'cd ~ && chown -R me ./proj' 'cd /usr && sudo chown -R me local' 'cd ~ && rm -rf $PWD/build' 'cd ~ && ls | xargs rm -f' \
+         'cd ~/proj && ls | xargs rm -rf' 'cd - && rm -rf ..' 'cd $X && rm -rf ..' 'cd ~/proj && rsync -a --delete build/ ./site/' \
+         'cd ~ && chmod -R u+w proj' 'cd /Users && sudo chown -R admin ./axf-test-user/proj' 'cd / && chmod -R 755 ./tmp/x'; do
+  want165 "" "$c"
+done
+# Through the hook: an ask for the nesting, a deny for the rest, and the
+# config check reads the widened ${HOME} operators too.
+fresh; [ "$(pdec 'sh -c sh -c sh -c sh -c rm -rf ~')" = ask ] && pass "#165 hook: four nested shells are asked" || fail "#165 hook: four nested shells not asked"
+for c in 'f(){ f|f& };f' 'rm -rf ${HOME%/}' 'rm -rf ~\' 'dd if=x.img of=/dev/dm-0' 'cd ~/x && rm -rf ..'; do
+  fresh; [ "$(pdec "$c")" = deny ] && pass "#165 hook denies: $c" || fail "#165 hook did not deny: $c"
+  fresh; [ "$(nojq_decision "$(nojq_pre "$c")")" = deny ] && pass "#165 hook, no jq, denies: $c" || fail "#165 hook, no jq, did not deny: $c"
+done
+for c in 'rm -rf ${HOME%/}/.config/axonflow' 'rm -rf ${HOME:0}/.config/axonflow' 'cat ${HOME#x}/.config/axonflow/hosted-claude-code.json'; do
+  [ "$(cwdec proj "$c")" = ask ] && pass "#165 config check asks: $c" || fail "#165 config check misses: $c"
+done
+# Timing: the fork-bomb reader stays inside the budgets, and past 512
+# definitions it asks.
+fdefs() { local i; for ((i = 0; i < $1; i++)); do printf 'f%d() { ls | wc -l & }\n' "$i"; done; }
+timed "" "#165: a here-doc of 300 functions with pipes" "$(printf "cat <<'EOF' > lib.sh\n%s\nEOF" "$(fdefs 300)")"
+timed ask "#165: 600 function definitions: past the reader's budget" "$(printf "cat <<'EOF' > lib.sh\n%s\nEOF" "$(fdefs 600)")"
+timed deny "#165: 300 functions, then a fork bomb" "$(printf "cat <<'EOF' > lib.sh\n%s\nEOF\nb(){ b|b& };b" "$(fdefs 300)")"
+TIMED_MAX=4 timed ask "#165: 3000 unclosed nested definitions: past the reader's budget" "$(rep 'f(){ ' 3000)| x"
+TIMED_MAX=4 timed "" "#165: a 15 KB word, then f()" "echo $(rep 'a/' 7500) f() | x"
+# The run of backslashes at the end is counted in one pass (a bash 3.2
+# pattern on it is quadratic: 10 s for 60000).
+TIMED_MAX=4 timed "" "#165: a command ending in 14000 backslashes" "echo x$(rep '\' 14000)"
+TIMED_MAX=4 timed ask "#165: a command ending in 60001 backslashes" "echo x$(rep '\' 60001)"
+# Over-read, on the safe side: the quote-dropping reading of a nested script
+# does not follow its cd, so .. is read from the outer directory.
+want165 "a recursive rm of .. (in ~/a)" 'cd ~/a && bash -c "cd b && rm -rf .."'
+
 echo "--- redaction ---"
 for c in 'curl -H "X-Api-Key: 9f8e7d6c5b4a39281706" x' 'mysql -u root --password S3cretPassw0rd' 'mysql -pS3cretPassw0rd' \
          'psql postgres://admin:hunter2hunter2@db/x' 'curl -u admin:hunter2hunter2 x' 'echo eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.abcdefghijklmnop' \
