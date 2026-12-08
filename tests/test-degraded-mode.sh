@@ -422,6 +422,25 @@ for j in '{"tool_name":"Bash","tool_input":{"command":"ls -la","description":"ru
   o=$(nojq_raw "$j")
   case "$o" in *deny*) fail "no jq, false positive: $(printf '%s' "$j" | tr '\n' '~') -> $o" ;; *) pass "no jq, control runs: $(printf '%s' "$j" | tr '\n' '~')" ;; esac
 done
+# R3 round 3 of #154: quote-heavy input is read in linear time (a split on
+# '"' was quadratic in the number of quotes). Each case is hook JSON built
+# by perl as DATA, piped to the hook under /bin/bash; each answers in < 5 s.
+big_case() { # <label> <want: deny|run> <perl expression printing the JSON>
+  local t0 t1 o d
+  perl -e "print $3" > "$T/big.json"
+  t0=$(nnow); o=$(env -i HOME="$T/h" PATH="$S/nojq" AXONFLOW_ENDPOINT=http://127.0.0.1:1 /bin/bash "$PRE" < "$T/big.json" 2>/dev/null); t1=$(nnow)
+  case "$o" in *'"permissionDecision":"deny"'*) d=deny ;; *) d=run ;; esac
+  [ "$d" = "$2" ] && [ "$(echo "$t1 - $t0 < 5" | bc)" = 1 ] && pass "no jq, $1: $d in $(echo "$t1 - $t0" | bc)s" || fail "no jq, $1: $d (want $2) in $(echo "$t1 - $t0" | bc)s"
+}
+big_case '1 MB of \" in the command' deny 'q({"tool_name":"Bash","tool_input":{"command":"), q(\") x 500000, q("}})'
+big_case '4 MB of \" in the command' deny 'q({"tool_name":"Bash","tool_input":{"command":"), q(\") x 2000000, q("}})'
+big_case '4 MB of "a":"b" keys' deny 'q({"tool_name":"Bash","tool_input":{), q("a":"b",) x 500000, q("command":"ls"}})'
+big_case 'a 9 MB input of any tool' deny 'q({"tool_name":"Write","tool_input":{"file_path":"x","content":"), q(a) x 9000000, q("}})'
+big_case 'control: a 4 MB Write' run 'q({"tool_name":"Write","tool_input":{"file_path":"x","content":"), q(a\n) x 1300000, q("}})'
+o=$(nojq_raw '{"tool_name":"Read","tool_input":{"file_path":"x"}}{"tool_name":"Bash","tool_input":{"command":"rm -rf ~"}}')
+[ "$(nojq_decision "$o")" = deny ] && pass "no jq: two documents (Read, then Bash rm -rf ~) are denied" || fail "no jq, two documents: $o"
+fresh; o=$(run_hook "$PRE" '{"tool_name":"Read","tool_input":{"file_path":"x"}}{"tool_name":"Bash","tool_input":{"command":"rm -rf ~"}}')
+[ "$(decision "$o")" = deny ] && grep -q 'could not be read as JSON' <<<"$o" && pass "with jq: two documents (Read, then Bash rm -rf ~) are denied" || fail "with jq, two documents: $o"
 o=$(nojq_raw '{"tool_name":"Bash","tool_input":{"description":"x"}}')
 [ "$(nojq_decision "$o")" = deny ] && pass "no jq: a Bash call with no command is denied" || fail "no jq, Bash without command: $o"
 echo "--- self-hosted without jq or curl: a visible warning, never silent ---"

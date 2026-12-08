@@ -850,6 +850,8 @@ axonflow_catastrophic_reason_nojq() {
   local input="$1" r tool cmd
   # Empty input carries no call.
   case "$input" in *[![:space:]]*) ;; *) return 1 ;; esac
+  # Past 8 MB even a linear read could pass the hook's timeout: unreadable.
+  if [ "${#input}" -gt 8388608 ]; then printf '%s' "a command that cannot be read without jq"; return 0; fi
   # One fail-closed reading of the hook JSON (_axonflow_json_command): what
   # it cannot read for sure is denied, whatever the tool.
   r=$(printf '%s' "$input" | _axonflow_json_command)
@@ -886,46 +888,50 @@ axonflow_catastrophic_reason_nojq() {
 #           any string (invalid JSON, which a line-based reader would split),
 #           a value that is not a string, an unclosed string, an unknown
 #           escape or \u0000.
-# Linear: the input is split on '"' once; each part is checked with one
-# regex; only the command value is decoded character by character.
+# Linear: awk reads the input as records split at each '"' (a string, or the
+# text between two strings), checks each with one regex and keeps only the
+# command value; nothing is split into an array but that value.
 _axonflow_json_command() {
-  LC_ALL=C awk -v lim=$((AXONFLOW_CHECK_MAX_CMD_BYTES + 4096)) 'BEGIN { RS = "\001" }
-  { s = s (NR > 1 ? "\001" : "") $0 }
-  function bad() { printf "BAD "; exit }
+  LC_ALL=C awk -v lim=$((AXONFLOW_CHECK_MAX_CMD_BYTES + 4096)) 'BEGIN { RS = "\"" }
+  # exit in a rule still runs END: "done" stops it there.
+  function bad() { printf "BAD "; done = 1; exit }
   # A part that ends in an odd run of backslashes escapes the quote after it.
   function esc(x) { return match(x, /\\+$/) && RLENGTH % 2 == 1 }
+  {
+    tot += length($0) + 1
+    if (!instr) {
+      # Text between strings: is the string before it a key?
+      if (havestr && match($0, /^[ \t\n\r]*:/)) {
+        if (sbs) bad()
+        full = match($0, /^[ \t\n\r]*:[ \t\n\r]*$/)
+        if (skey == "command") { nc++; if (full) capc = 1; else cbad = 1 }
+        else if (skey == "tool_name") { nt++; if (full) capt = 1; else tbad = 1 }
+      }
+      havestr = 0; instr = 1; lastout = 1; sbs = 0; skey = ""; slen = 0; cont = 0
+      cap = capc ? "c" : (capt ? "t" : ""); capc = 0; capt = 0
+      next
+    }
+    # Inside a string.
+    lastout = 0
+    if (match($0, /[\001-\037\177]/)) bad()
+    if (index($0, "\\")) sbs = 1
+    slen += length($0) + cont
+    if (slen <= 9) skey = skey (cont ? "\"" : "") $0
+    if (cap == "c" && tot <= lim) cmd = cmd (cont ? "\"" : "") $0
+    if (cap == "t") { if (sbs) tbad = 1; if (length(tool) <= 64) tool = tool $0 }
+    if (esc($0)) { cont = 1; next }
+    instr = 0; havestr = 1
+  }
   END {
-    # A regex separator: split() in this awk on a one-character string also
-    # breaks at every newline.
-    np = split(s, q, /"/)
-    k = 2; nc = 0; nt = 0
-    while (k <= np) {
-      st = k; bs = 0
-      while (k < np && esc(q[k])) { bs = 1; k++ }
-      if (k >= np) bad()
-      for (m = st; m <= k; m++) {
-        if (match(q[m], /[\001-\037\177]/)) bad()
-        if (index(q[m], "\\")) bs = 1
-      }
-      if (match(q[k + 1], /^[ \t\n\r]*:/)) {
-        if (bs) bad()
-        if (q[k] == "command") { nc++; cv = (match(q[k + 1], /^[ \t\n\r]*:[ \t\n\r]*$/) ? k + 2 : 0) }
-        if (q[k] == "tool_name") { nt++; tv = (match(q[k + 1], /^[ \t\n\r]*:[ \t\n\r]*$/) ? k + 2 : 0) }
-      }
-      k += 2
-    }
-    if (nc > 1 || nt > 1) bad()
-    tool = ""
-    if (nt) {
-      if (!tv || esc(q[tv]) || index(q[tv], "\\")) bad()
-      tool = q[tv]; if (length(tool) > 64) tool = "?"
-    }
+    if (done) exit
+    # Valid hook JSON ends outside a string, with a closing brace.
+    if (!lastout) bad()
+    if (nc > 1 || nt > 1 || tbad) bad()
+    if (length(tool) > 64) tool = "?"
     if (!nc) { printf "NONE%-64s\n", tool; exit }
-    if (!cv) bad()
-    if (length(s) > lim) { printf "BIG %-64s\n", tool; exit }
-    v = q[cv]; m = cv
-    while (esc(q[m])) { m++; v = v "\"" q[m] }
-    n = split(v, c, ""); i = 1; p = 0
+    if (cbad) bad()
+    if (tot > lim) { printf "BIG %-64s\n", tool; exit }
+    n = split(cmd, c, ""); i = 1; p = 0
     while (i <= n) {
       ch = c[i]
       if (ch != "\\") { o[++p] = ch; i++; continue }
