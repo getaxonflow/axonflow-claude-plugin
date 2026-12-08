@@ -117,6 +117,9 @@ axonflow_require $AXONFLOW_DEGRADED_FUNCTIONS || _axf_load_fail "scripts/lib/deg
     TOOL_NAME=$(printf '%s' "$INPUT" | jq -r '.tool_name // empty' 2>/dev/null)
     TOOL_INPUT=$(printf '%s' "$INPUT" | jq -c '.tool_input // {}' 2>/dev/null)
     HOOK_CWD=$(printf '%s' "$INPUT" | jq -r '.cwd // empty' 2>/dev/null)
+    # The seatbelt reads relative targets (rm -rf ., *) from the call's
+    # directory: only a string cwd, as the no-jq reader takes it.
+    SEATBELT_CWD=$(printf '%s' "$INPUT" | jq -r '.cwd | strings | select(index("\n") == null)' 2>/dev/null)
     HOOK_SESSION_ID=$(printf '%s' "$INPUT" | jq -r '.session_id // empty' 2>/dev/null | tr -d '\r\n')
     HOOK_STATEMENT=$(printf '%s' "$TOOL_INPUT" | jq -r '.command // .file_path // empty' 2>/dev/null)
     if axonflow_plugin_disabled; then
@@ -136,7 +139,7 @@ axonflow_require $AXONFLOW_DEGRADED_FUNCTIONS || _axf_load_fail "scripts/lib/deg
     # Both checks share one time budget (AXONFLOW_CHECK_MAX_SECONDS): past it
     # the call is asked, never allowed.
     _AXF_CHECK_T0=$SECONDS
-    SEATBELT_RULE=$(axonflow_catastrophic_reason "$TOOL_NAME" "$TOOL_INPUT") || SEATBELT_RULE=""
+    SEATBELT_RULE=$(axonflow_catastrophic_reason "$TOOL_NAME" "$TOOL_INPUT" "$SEATBELT_CWD") || SEATBELT_RULE=""
     SEATBELT_SLOW=""
     if [ "$SEATBELT_RULE" = "$AXONFLOW_SLOW_RULE" ]; then SEATBELT_RULE=""; SEATBELT_SLOW=1; fi
     if axonflow_seatbelt_off; then
