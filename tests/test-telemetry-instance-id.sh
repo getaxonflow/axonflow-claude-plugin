@@ -5,8 +5,11 @@
 # "unknown" (axonflow-claude-plugin#139).
 #
 # Runs offline: AXONFLOW_CHECKPOINT_URL points at a local stub; no ping
-# leaves the machine. Run with /bin/bash -p tests/test-telemetry-instance-id.sh
-# to exercise the stock macOS bash 3.2.
+# leaves the machine. The scripts it runs start with #!/usr/bin/env bash, so
+# they run under the first bash on PATH: running this file with /bin/bash -p
+# alone does not exercise the stock macOS bash 3.2. For that, put a bash ->
+# /bin/bash link first on PATH:
+#   B=$(mktemp -d); ln -s /bin/bash "$B/bash"; PATH="$B:$PATH" /bin/bash -p tests/test-telemetry-instance-id.sh
 set -u
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 SCRIPT="$ROOT/scripts/telemetry-ping.sh"
@@ -33,9 +36,11 @@ s.serve_forever()
 PY
 STUB_PID=$!
 for _ in 1 2 3 4 5 6 7 8 9 10; do [ -s "$WORK/port" ] && break; sleep 0.3; done
-export AXONFLOW_CHECKPOINT_URL="http://127.0.0.1:$(cat "$WORK/port")/v1/ping"
+AXONFLOW_CHECKPOINT_URL="http://127.0.0.1:$(cat "$WORK/port")/v1/ping"
+export AXONFLOW_CHECKPOINT_URL
 # The script also probes the platform for its version; keep that local too.
-export AXONFLOW_ENDPOINT="http://127.0.0.1:$(cat "$WORK/port")"
+AXONFLOW_ENDPOINT="http://127.0.0.1:$(cat "$WORK/port")"
+export AXONFLOW_ENDPOINT
 unset AXONFLOW_TELEMETRY AXONFLOW_MODE AXONFLOW_AUTH AXONFLOW_TRY AXONFLOW_HARNESS
 
 # A PATH where uuidgen exists but fails, as on a host without one.
