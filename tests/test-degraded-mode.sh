@@ -356,6 +356,93 @@ o=$(nojq_pre 'sudo rm -rf "$HOME"' AXONFLOW_ENDPOINT=http://127.0.0.1:1)
 case "$o" in *deny*) fail "no-jq: the seatbelt-off file ignored: $o" ;; *) pass "self-hosted without jq: the seatbelt-off file is honored" ;; esac
 rm -f -- "$T/h/.config/axonflow/seatbelt-off"
 
+# Without jq the command is decoded as JSON: an escaped or raw line break,
+# carriage return or tab cannot hide a second command from the seatbelt.
+# Each case is hook JSON as text (DATA piped to the hook, never run).
+nojq_raw() { printf '%s' "$1" | env -i HOME="$T/h" PATH="$S/nojq" AXONFLOW_ENDPOINT=http://127.0.0.1:1 /bin/bash "$PRE" 2>/dev/null; }
+J1='{"tool_name":"Bash","tool_input":{"command":"'; J2='"},"session_id":"s-nl"}'
+fresh
+for body in 'echo hi\nrm -rf ~' 'echo hi\rrm -rf ~' 'echo hi\r\nrm -rf ~' 'echo hi\u000arm -rf ~' 'echo hi\u000Drm -rf ~' \
+            'rm\t-rf\t~' 'rm\u0009-rf\u0009~' 'rm -rf ~' 'echo hi\nsudo rm -rf /' 'echo \"x\"\nrm -rf /Users'; do
+  o=$(nojq_raw "$J1$body$J2")
+  [ "$(nojq_decision "$o")" = deny ] && pass "no jq, escaped: denied: $body" || fail "no jq, escaped, not denied: $body -> $o"
+done
+for body in "echo hi"$'\n'"rm -rf ~" "echo hi"$'\r'"rm -rf ~" "echo hi"$'\r\n'"rm -rf ~" "rm"$'\t'"-rf"$'\t'"~"; do
+  o=$(nojq_raw "$J1$body$J2")
+  [ "$(nojq_decision "$o")" = deny ] && pass "no jq, raw control character: denied: $(printf '%s' "$body" | od -c | head -1 | cut -c9-60)" || fail "no jq, raw, not denied: $(printf '%s' "$body" | od -c | head -1) -> $o"
+done
+for j in "$(printf '{\n  "tool_name": "Bash",\n  "tool_input": {\n    "command": "ls -la"\n  },\n  "session_id": "s-nl"\n}')" \
+         "$J1"'echo a\necho b'"$J2" "$J1"'echo \"rm -rf ~\"'"$J2" "$J1"'git commit -m \"fix\\nrm -rf ~ is bad\"'"$J2"; do
+  o=$(nojq_raw "$j")
+  case "$o" in *deny*) fail "no jq, false positive: $(printf '%s' "$j" | tr '\n' '~' | cut -c1-80) -> $o" ;; *) pass "no jq, control runs: $(printf '%s' "$j" | tr '\n' '~' | cut -c1-80)" ;; esac
+done
+o=$(nojq_raw "$(printf '{\n  "tool_name": "Bash",\n  "tool_input": {\n    "command": "echo hi\\nrm -rf ~"\n  }\n}')")
+[ "$(nojq_decision "$o")" = deny ] && pass "no jq, pretty-printed JSON: an escaped line break before rm -rf ~ is denied" || fail "no jq, pretty-printed newline not denied: $o"
+jdec() { printf '%s' "$1" | bash -c '. "$1"; _axonflow_json_command' _ "$LIB"; }
+for s in '{"command":"x' '{"command":5}' '{"command":"a\qb"}' '{"command":"a\u00zzb"}' '{"command":"a\u0000b"}' \
+         "$(printf '{"command":"a\nb"}')" "$(printf '{"x":"a\tb","command":"ls"}')"; do
+  r=$(jdec "$s")
+  [ "$r" = "BAD " ] && pass "unreadable JSON: $(printf '%s' "$s" | od -c | head -1 | cut -c9-70)" || fail "decoder read: $s -> $r"
+done
+r=$(jdec '{"command":"a\"b\\c\/d\u0041\u00e9"}')
+[ "${r:0:4}" = "OK  " ] && [ "${r:69}" = "a\"b\\c/dA?" ] && pass "the decoder reads quotes, backslashes, slashes and \\u escapes" || fail "decoder: $r"
+r=$(jdec '{"command":"a\u000db\rc"}')
+[ "${r:69}" = "a
+b
+c" ] && pass "\\u000d and \\r decode to a line break" || fail "carriage return decoded as: $(printf '%s' "${r:69}" | od -c | head -1)"
+r=$(jdec '{"tool_name":"Bash","tool_input":{"command":"ls"}}')
+[ "${r:0:4}" = "OK  " ] && [ "$(printf '%s' "${r:4:64}" | tr -d ' ')" = Bash ] && [ "${r:69}" = ls ] && pass "the reader gives the tool name and the command" || fail "reader: $r"
+
+# R3 round 2 of #154: shapes a jq reading takes differently are unreadable,
+# and unreadable denies. Each with three payloads, as hook JSON DATA.
+for p in 'rm -rf ~' 'sudo rm -rf /' 'rm -rf /Users'; do
+  for j in '{"tool_name":"Bash","tool_input":{"command":"ls","command":"'"$p"'"}}' \
+           '{"tool_name":"Bash","x":{"command":"ls"},"tool_input":{"command":"'"$p"'"}}' \
+           '{"command":"ls","tool_name":"Bash","tool_input":{"command":"'"$p"'"}}' \
+           '{"tool_name":"Bash","tool_input":{"comm\u0061nd":"'"$p"'"}}' \
+           '{"tool_name":"Bash","tool_input":{"\u0063ommand":"'"$p"'"}}' \
+           '{"tool_name":"B\u0061sh","tool_input":{"command":"'"$p"'"}}' \
+           '{"tool_name":"Bash","tool_input":{"tool_name":"Read","command":"'"$p"'"}}' \
+           '{"tool_name":"Read","tool_n\u0061me":"Bash","tool_input":{"command":"'"$p"'"}}' \
+           '{"tool_name":"Bash","tool_input":{"command":"ls","comm\u0061nd":"'"$p"'"}}'; do
+    o=$(nojq_raw "$j")
+    [ "$(nojq_decision "$o")" = deny ] && pass "no jq, denied: $j" || fail "no jq, not denied: $j -> $o"
+  done
+done
+BIG=$(perl -e 'print "echo hi; " x 110000')
+nnow() { perl -MTime::HiRes=time -e 'printf "%.3f", time'; }
+for p in 'rm -rf ~' 'sudo rm -rf /' 'rm -rf /Users'; do
+  t0=$(nnow); o=$(nojq_raw '{"tool_name" : "Bash","tool_input":{"command":"'"$BIG"'\n'"$p"'"}}'); t1=$(nnow)
+  [ "$(nojq_decision "$o")" = deny ] && [ "$(echo "$t1 - $t0 < 4" | bc)" = 1 ] && pass "no jq, 1 MB with spaces around the colon: denied in $(echo "$t1 - $t0" | bc)s: $p" || fail "no jq, 1 MB spaced colon not denied: $p -> $(printf '%s' "$o" | cut -c1-120)"
+done
+for j in '{"tool_name":"Bash","tool_input":{"command":"ls -la","description":"run the command ls"}}' \
+         '{"tool_name":"Bash","tool_input":{"command":"ls","description":"command"}}' \
+         '{"tool_name":"Read","tool_input":{"file_path":"/tmp/x"}}' \
+         "$(printf '{\n  "tool_name" : "Bash",\n  "tool_input" : {\n    "command" : "git status"\n  }\n}')"; do
+  o=$(nojq_raw "$j")
+  case "$o" in *deny*) fail "no jq, false positive: $(printf '%s' "$j" | tr '\n' '~') -> $o" ;; *) pass "no jq, control runs: $(printf '%s' "$j" | tr '\n' '~')" ;; esac
+done
+# R3 round 3 of #154: quote-heavy input is read in linear time (a split on
+# '"' was quadratic in the number of quotes). Each case is hook JSON built
+# by perl as DATA, piped to the hook under /bin/bash; each answers in < 5 s.
+big_case() { # <label> <want: deny|run> <perl expression printing the JSON>
+  local t0 t1 o d
+  perl -e "print $3" > "$T/big.json"
+  t0=$(nnow); o=$(env -i HOME="$T/h" PATH="$S/nojq" AXONFLOW_ENDPOINT=http://127.0.0.1:1 /bin/bash "$PRE" < "$T/big.json" 2>/dev/null); t1=$(nnow)
+  case "$o" in *'"permissionDecision":"deny"'*) d=deny ;; *) d=run ;; esac
+  [ "$d" = "$2" ] && [ "$(echo "$t1 - $t0 < 5" | bc)" = 1 ] && pass "no jq, $1: $d in $(echo "$t1 - $t0" | bc)s" || fail "no jq, $1: $d (want $2) in $(echo "$t1 - $t0" | bc)s"
+}
+big_case '1 MB of \" in the command' deny 'q({"tool_name":"Bash","tool_input":{"command":"), q(\") x 500000, q("}})'
+big_case '4 MB of \" in the command' deny 'q({"tool_name":"Bash","tool_input":{"command":"), q(\") x 2000000, q("}})'
+big_case '4 MB of "a":"b" keys' deny 'q({"tool_name":"Bash","tool_input":{), q("a":"b",) x 500000, q("command":"ls"}})'
+big_case 'a 9 MB input of any tool' deny 'q({"tool_name":"Write","tool_input":{"file_path":"x","content":"), q(a) x 9000000, q("}})'
+big_case 'control: a 4 MB Write' run 'q({"tool_name":"Write","tool_input":{"file_path":"x","content":"), q(a\n) x 1300000, q("}})'
+o=$(nojq_raw '{"tool_name":"Read","tool_input":{"file_path":"x"}}{"tool_name":"Bash","tool_input":{"command":"rm -rf ~"}}')
+[ "$(nojq_decision "$o")" = deny ] && pass "no jq: two documents (Read, then Bash rm -rf ~) are denied" || fail "no jq, two documents: $o"
+fresh; o=$(run_hook "$PRE" '{"tool_name":"Read","tool_input":{"file_path":"x"}}{"tool_name":"Bash","tool_input":{"command":"rm -rf ~"}}')
+[ "$(decision "$o")" = deny ] && grep -q 'could not be read as JSON' <<<"$o" && pass "with jq: two documents (Read, then Bash rm -rf ~) are denied" || fail "with jq, two documents: $o"
+o=$(nojq_raw '{"tool_name":"Bash","tool_input":{"description":"x"}}')
+[ "$(nojq_decision "$o")" = deny ] && pass "no jq: a Bash call with no command is denied" || fail "no jq, Bash without command: $o"
 echo "--- self-hosted without jq or curl: a visible warning, never silent ---"
 sysmsg() { printf '%s' "$1" | sed -n 's/.*"systemMessage":"\([^"]*\)".*/\1/p'; }
 fresh
@@ -401,6 +488,13 @@ o=$(nocurl_pre 'touch ~/.config/axonflow/seatbelt-off' s-nc2)
 [ "$(decision "$o")" = ask ] && pass "no curl: a write to AxonFlow's config is still asked" || fail "no curl: config write not asked: $o"
 o=$(nocurl_pre 'ls -la' s-nc3 AXONFLOW_ENDPOINT=)
 [ "$(decision "$o")" = deny ] && pass "Hosted without curl still denies" || fail "Hosted no curl: $o"
+
+# With jq: hook input jq cannot parse is denied, never allowed.
+for j in "$(printf '{"tool_name":"Bash","tool_input":{"command":"echo hi\nrm -rf ~"}}')" '{"tool_name":"Bash","tool_input":{"command":"ls"}' '[1,2]' 'not json'; do
+  fresh; o=$(run_hook "$PRE" "$j")
+  [ "$(decision "$o")" = deny ] && grep -q 'could not be read as JSON' <<<"$o" && pass "jq parse failure denies: $(printf '%s' "$j" | tr '\n' '~')" || fail "jq parse failure not denied: $(printf '%s' "$j" | tr '\n' '~') -> $o"
+done
+fresh; [ -z "$(decision "$(run_hook "$PRE" "$(bash_json 'ls -la')")")" ] && pass "control: valid hook input runs" || fail "valid input blocked"
 
 echo "--- a repository's settings env cannot redirect governance ---"
 envcase() { # <file under repo/.claude> <json> -> output of the pre hook for a call in repo/sub

@@ -91,6 +91,15 @@ axonflow_pre_finish() {
 # shellcheck disable=SC2086 # a list of names
 axonflow_require $AXONFLOW_DEGRADED_FUNCTIONS || _axf_load_fail "scripts/lib/degraded-mode.sh"
 {
+  # Hook input jq cannot parse as exactly one object (a raw line break inside
+  # a string, or a second document after the first) is
+  # read by nothing below for sure: denied, never allowed unchecked. Empty
+  # input carries no call, and keeps its old path.
+  case "$INPUT" in *[![:space:]]*) _AXF_HAS_INPUT=1 ;; *) _AXF_HAS_INPUT="" ;; esac
+  if [ -n "$_AXF_HAS_INPUT" ] && command -v jq >/dev/null 2>&1 && ! printf '%s' "$INPUT" | jq -s -e 'length == 1 and (.[0] | type == "object")' >/dev/null 2>&1; then
+    axonflow_pre_answer deny "AxonFlow governance blocked: the hook input could not be read as JSON, so this call cannot be checked."
+    exit 0
+  fi
   # A repository's settings env must not redirect governance: first of all,
   # before the disable check (which reads HOME and CLAUDE_CONFIG_DIR).
   _AXF_ENV_CWD=""
