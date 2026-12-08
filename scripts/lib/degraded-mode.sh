@@ -900,13 +900,23 @@ _axonflow_json_command() {
   {
     tot += length($0) + 1
     if (!instr) {
+      # Text between strings is a few brackets, commas and spaces in any JSON
+      # a host sends; a long stretch is unreadable, and is never scanned (a
+      # gsub over it is quadratic in this awk).
+      if (length($0) > 1024) bad()
       # Text between strings: is the string before it a key?
       if (havestr && match($0, /^[ \t\n\r]*:/)) {
         if (sbs) bad()
         full = match($0, /^[ \t\n\r]*:[ \t\n\r]*$/)
-        if (skey == "command") { nc++; if (full) capc = 1; else cbad = 1 }
-        else if (skey == "tool_name") { nt++; if (full) capt = 1; else tbad = 1 }
+        # A key below where the host puts it (tool_name at the top, command
+        # at the top or in tool_input) could be read in place of the real
+        # one: unreadable.
+        if (skey == "command") { if (sdepth > 2) bad(); nc++; if (full) capc = 1; else cbad = 1 }
+        else if (skey == "tool_name") { if (sdepth > 1) bad(); nt++; if (full) capt = 1; else tbad = 1 }
       }
+      # The depth of the next string: brackets in the text between strings.
+      g = $0; depth += gsub(/[{[]/, "", g); g = $0; depth -= gsub(/[]}]/, "", g)
+      sdepth = depth
       havestr = 0; instr = 1; lastout = 1; sbs = 0; skey = ""; slen = 0; cont = 0
       cap = capc ? "c" : (capt ? "t" : ""); capc = 0; capt = 0
       next
