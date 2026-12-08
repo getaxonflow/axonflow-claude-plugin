@@ -134,9 +134,29 @@ INSTANCE_ID=""
 if [ -f "$STAMP_FILE" ]; then
   INSTANCE_ID=$(head -1 "$STAMP_FILE" 2>/dev/null | tr -dc 'a-f0-9-' | head -c 64)
 fi
+# A new id must be a real UUID on every platform. Git Bash on Windows has
+# neither uuidgen nor /proc/sys/kernel/random/uuid, and the old final
+# fallback was the literal "unknown": every Windows install then shared that
+# one id, and the read above stripped it to empty, so it never persisted
+# (axonflow-claude-plugin#139). /dev/urandom via od is in Git Bash, macOS and
+# Linux; $RANDOM is the last resort. Never send a placeholder.
+new_instance_id() {
+  local id hex
+  id=$(uuidgen 2>/dev/null | tr '[:upper:]' '[:lower:]' | tr -dc 'a-f0-9-')
+  [ "${#id}" -eq 36 ] && { echo "$id"; return; }
+  id=$(cat /proc/sys/kernel/random/uuid 2>/dev/null | tr '[:upper:]' '[:lower:]' | tr -dc 'a-f0-9-')
+  [ "${#id}" -eq 36 ] && { echo "$id"; return; }
+  hex=$(od -An -N16 -tx1 /dev/urandom 2>/dev/null | tr -dc 'a-f0-9')
+  if [ "${#hex}" -ne 32 ]; then
+    hex=$(printf '%04x%04x%04x%04x%04x%04x%04x%04x' \
+      "$RANDOM" "$RANDOM" "$RANDOM" "$RANDOM" "$RANDOM" "$RANDOM" "$RANDOM" "$RANDOM")
+  fi
+  # RFC 4122 version 4 layout: version nibble 4, variant nibble 8-b.
+  printf '%s-%s-4%s-%x%s-%s\n' "${hex:0:8}" "${hex:8:4}" "${hex:13:3}" \
+    $(( (0x${hex:16:1} & 3) | 8 )) "${hex:17:3}" "${hex:20:12}"
+}
 if [ -z "$INSTANCE_ID" ]; then
-  INSTANCE_ID=$(uuidgen 2>/dev/null || cat /proc/sys/kernel/random/uuid 2>/dev/null || echo "unknown")
-  INSTANCE_ID=$(echo "$INSTANCE_ID" | tr '[:upper:]' '[:lower:]')
+  INSTANCE_ID=$(new_instance_id)
 fi
 
 # Step 6: resolve endpoint. AXONFLOW_MODE wins when set — pre-tool-check.sh
