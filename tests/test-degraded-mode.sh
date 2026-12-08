@@ -1540,6 +1540,28 @@ for dc in "/tmp/x/y|rm -rf .." "$H/proj|rm -rf *" "$H|rm -rf ./node_modules" "$H
           "proj|rm -rf .." "~|rm -rf ." '$HOME|rm -rf *' "~/x|rm -rf .." "|rm -rf ." "/Users/*|rm -rf ." "/Users/axf-t?st-user|rm -rf ." "$(printf '/Users/axf-t\303\251st|rm -rf .')" "$H/../$(printf 'x%.0s' $(seq 4100))|rm -rf .."; do
   want166 "" "${dc%%|*}" "${dc#*|}"
 done
+# R3 round 1 on #171: raw hook JSON, the cwd read as the hook reads it with
+# jq. The 4096-byte cap is on the decoded name in both readers, and \b and
+# \f are control bytes in both (so neither takes the name).
+sbraw() { # <hook json>
+  local a b
+  # The jq reads are here, not inside the bash -c string (as in sb165).
+  a=$(HOME="$HOME_FOR_LIB" bash -c '. "$1"; axonflow_catastrophic_reason Bash "$2" "$3"' _ "$LIB" "$(printf '%s' "$1" | jq -c '.tool_input')" "$(printf '%s' "$1" | jq -r '.cwd | strings | select(index("\n") == null)')")
+  b=$(HOME="$HOME_FOR_LIB" bash -c '. "$1"; axonflow_catastrophic_reason_nojq "$2"' _ "$LIB" "$1")
+  [ "$a" = "$b" ] || { printf 'READERS DIFFER: jq=%s nojq=%s' "$a" "$b"; return; }
+  printf '%s' "$a"
+}
+wantraw() { # <expected reason> <label> <cwd as JSON string text> <command>
+  local r; r=$(sbraw "{\"tool_name\":\"Bash\",\"tool_input\":{\"command\":\"$4\"},\"cwd\":\"$3\"}")
+  [ "$r" = "$1" ] && pass "#166 raw: $2 -> ${r:-allowed}" || fail "#166 raw: $2: got '${r}', want '${1}'"
+}
+SL2100=$(printf '\\/%.0s' $(seq 2100)); SL4097=$(printf '\\/%.0s' $(seq 4097))
+wantraw "a recursive rm of . (in ~)" 'cwd of 2100 \/ then Users\/axf-test-user (4220 bytes raw, 2119 decoded)' "${SL2100}Users\\/axf-test-user" 'rm -rf .'
+wantraw "" 'cwd of 4097 \/ (4097 bytes decoded)' "$SL4097" 'rm -rf .'
+wantraw "" 'cwd ending in \b' '/Users/axf-test-user\b' 'rm -rf ..'
+wantraw "" 'cwd ending in /\f' '/Users/axf-test-user/\f' 'rm -rf ..'
+wantraw "" 'cwd ending in \u0008' '/Users/axf-test-user\u0008' 'rm -rf ..'
+wantraw "a recursive rm of .. (in /Users/axf-test-user/x)" 'cwd with \/ and x' '\/Users\/axf-test-user\/x' 'rm -rf ..'
 # The no-jq reader takes only a plain top-level cwd, with the same rules.
 r=$(jdec '{"tool_name":"Bash","cwd":"\/Users\/x","tool_input":{"command":"ls"}}')
 [ "${r:0:4}" = "OK  " ] && [ "$(printf '%s' "${r:69}" | head -1)" = /Users/x ] && pass "#166 reader: the top-level cwd, decoded" || fail "#166 reader: $r"
