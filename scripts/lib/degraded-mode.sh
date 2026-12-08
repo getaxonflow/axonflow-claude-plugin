@@ -752,11 +752,16 @@ _axonflow_drop_data_heredocs() {
 }
 
 # ${HOME} with any parameter operator names the home directory for the
-# checks: :- := :? :+ - = ? + % %% # ## / // ^ ^^ , ,, and the :offset
-# substring (${HOME:0}), zsh's :h :a ... modifiers included. sed -E, "@" as
-# the delimiter because "/" is one of the operators.
+# checks: :- := :? :+ - = ? + % %% # ## / // ^ ^^ , ,, @P @E @L ..., an index
+# ([0], [@]) and the :offset substring (${HOME:0}), zsh's :h :a ... modifiers
+# included; so does an unbraced zsh modifier ($HOME:h). sed -E, "!" as the
+# delimiter because "/" and "@" are operators.
 # shellcheck disable=SC2016 # sed writes a literal $HOME
-_AXF_HOME_PARAM_SED='s@\$\{HOME(:[^}]*|[-?+=%#/^,][^}]*)?\}@$HOME@g'
+_AXF_HOME_PARAM_SED='s!\$\{HOME(:[^}]*|[-?+=%#/^,@[][^}]*)?\}!$HOME!g;s!\$HOME:[A-Za-z]+!$HOME!g'
+# $(pwd), `pwd` (with -L or -P) and ~+ name the directory the shell is in:
+# written as $PWD for the seatbelt, which reads $PWD from a cd it followed.
+# shellcheck disable=SC2016 # sed writes a literal $PWD
+_AXF_PWD_SED='s!\$\([[:blank:]]*pwd([[:blank:]]+-[LP])?[[:blank:]]*\)!$PWD!g;s!`[[:blank:]]*pwd([[:blank:]]+-[LP])?[[:blank:]]*`!$PWD!g;s!(^|[[:blank:];&|(=])~\+(/|[[:blank:];&|)]|$)!\1$PWD\2!g'
 
 # _axonflow_fork_bomb: stdin is a command. Prints B when it defines a
 # function (f(){ ...; }, f() ( ... ), function f { ...; }) whose body runs
@@ -772,6 +777,9 @@ _axonflow_fork_bomb() {
   LC_ALL=C awk 'BEGIN { RS = "\001" }
   { s = (NR > 1 ? s "\001" : "") $0 }
   END {
+    # Quotes and backslashes only group: "f", \047f\047 and \f run f. Inside a
+    # body, $FUNCNAME (${FUNCNAME}, ${FUNCNAME[0]}) runs the function itself.
+    gsub(/[\042\047\\]/, "", s); gsub(/\$\{FUNCNAME(\[0\])?\}/, "$FUNCNAME", s)
     n = split(s, C, ""); D = " \t\n\r;&|(){}!"; L = " \t\n\r;&|(!{"; R = " \t\n\r;&|)}"
     # The last place each word stands as a command word: after start or one
     # of L, before the end or one of R.
@@ -823,10 +831,13 @@ _axonflow_fork_bomb() {
         if (index(D, c) > 0) {
           if (ws > 0) {
             pc = C[ws - 1]
-            if (m - ws == nl && index(L, pc) > 0 && index(R, c) > 0 && substr(s, ws, nl) == name) calls++
+            if (index(L, pc) > 0 && index(R, c) > 0 && ((m - ws == nl && substr(s, ws, nl) == name) || (m - ws == 9 && substr(s, ws, 9) == "$FUNCNAME"))) calls++
             ws = 0
           }
-          if (c == "|" || c == "&") pipe = 1
+          # A pipe or a background &; || and && run one after the other,
+          # and &> >& <& are redirections.
+          if (c == "|" && C[m - 1] != "|" && C[m + 1] != "|") pipe = 1
+          if (c == "&" && C[m - 1] != "&" && C[m + 1] != "&" && C[m - 1] != ">" && C[m - 1] != "<" && C[m + 1] != ">") pipe = 1
           if (c == op) d++
           else if (c == cl && --d == 0) break
         } else if (ws == 0) ws = m
@@ -867,13 +878,13 @@ _axonflow_catastrophic_reason_depth() {
       fi
       ;;
   esac
-  if printf '%s' "$cmd" | LC_ALL=C grep -Eq '>[[:space:]]*/dev/(r?disk[0-9]|sd[a-z]|hd[a-z]|nvme[0-9]|xvd[a-z]|vd[a-z]|mmcblk[0-9]|mapper/|dm-)'; then
+  if printf '%s' "$cmd" | LC_ALL=C grep -Eq '>[|]?[[:space:]]*/dev/(r?disk[0-9]|sd[a-z]|hd[a-z]|nvme[0-9]|xvd[a-z]|vd[a-z]|mmcblk[0-9]|mapper/|dm-)'; then
     printf '%s' "a raw write to a disk device"
     return 0
   fi
   # ${HOME}, ${HOME:?}, ${HOME:-x}, ${HOME%/}, ${HOME:0} ... all name the home
   # directory: write them as $HOME before the split below cuts the braces apart.
-  cmd=$(printf '%s' "$cmd" | sed -E "$_AXF_HOME_PARAM_SED")
+  cmd=$(printf '%s' "$cmd" | sed -E -e "$_AXF_HOME_PARAM_SED" -e "$_AXF_PWD_SED")
   # At the very end, a backslash escapes nothing and the shell drops it
   # (rm -rf ~\ runs rm -rf ~): drop one when the run at the end is odd.
   # (${cmd##*[!\\]} is quadratic in bash 3.2 on a long run: one awk pass.)
@@ -924,7 +935,20 @@ _axonflow_catastrophic_reason_depth() {
     # Follow cd (a bare cd goes home) for a later relative target: rm -rf .., $PWD, *.
     case "$first" in \\*) first="${first:1}" ;; esac
     case "$first" in
-      cd|pushd) _axonflow_cd_v "$arg" ;;
+      cd|pushd)
+        # Options are not the directory: cd -P ~, cd -- ~ (cd - is).
+        case "$arg" in
+          -?*)
+            local -a cw; local ci=1
+            read -r -a cw <<<"$uq"
+            while [ "$ci" -lt "${#cw[@]}" ]; do
+              case "${cw[$ci]}" in --) ci=$((ci + 1)); break ;; -[LPe@]*) ci=$((ci + 1)) ;; *) break ;; esac
+            done
+            arg="${cw[$ci]:-}"
+            ;;
+        esac
+        _axonflow_cd_v "$arg"
+        ;;
       popd) _AXONFLOW_CWD=""; _AXONFLOW_CWD_SHOWN="" ;;
     esac
   done <<EOF

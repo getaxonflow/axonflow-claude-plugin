@@ -1361,9 +1361,12 @@ done
 echo "--- #165: nesting, a trailing backslash, \${HOME} operators, named fork bombs, device-mapper, relative targets after cd ---"
 # Classified only (the library, with jq and without): nothing here runs.
 sb165() { # <command>: the seatbelt's reason, empty when allowed; both readers must agree
-  local a b
-  a=$(HOME="$HOME_FOR_LIB" bash -c '. "$1"; axonflow_catastrophic_reason Bash "$(jq -cn --arg c "$2" "{command: \$c}")"' _ "$LIB" "$1")
-  b=$(HOME="$HOME_FOR_LIB" bash -c '. "$1"; axonflow_catastrophic_reason_nojq "$(jq -cn --arg c "$2" "{tool_name: \"Bash\", tool_input: {command: \$c}}")"' _ "$LIB" "$1")
+  local a b ja jb
+  # The JSON is built here, not inside the bash -c string: bash 3.2 does not
+  # parse escaped quotes inside a $( ) there.
+  ja=$(jq -cn --arg c "$1" '{command: $c}'); jb=$(jq -cn --arg c "$1" '{tool_name: "Bash", tool_input: {command: $c}}')
+  a=$(HOME="$HOME_FOR_LIB" bash -c '. "$1"; axonflow_catastrophic_reason Bash "$2"' _ "$LIB" "$ja")
+  b=$(HOME="$HOME_FOR_LIB" bash -c '. "$1"; axonflow_catastrophic_reason_nojq "$2"' _ "$LIB" "$jb")
   [ "$a" = "$b" ] || { printf 'READERS DIFFER: jq=%s nojq=%s' "$a" "$b"; return; }
   printf '%s' "$a"
 }
@@ -1440,6 +1443,41 @@ for c in 'cd /tmp/build && rm -rf ../dist' 'cd /tmp/x/y && rm -rf ..' 'cd ~/proj
          'cd ~ && chown -R me ./proj' 'cd /usr && sudo chown -R me local' 'cd ~ && rm -rf $PWD/build' 'cd ~ && ls | xargs rm -f' \
          'cd ~/proj && ls | xargs rm -rf' 'cd - && rm -rf ..' 'cd $X && rm -rf ..' 'cd ~/proj && rsync -a --delete build/ ./site/' \
          'cd ~ && chmod -R u+w proj' 'cd /Users && sudo chown -R admin ./axf-test-user/proj' 'cd / && chmod -R 755 ./tmp/x'; do
+  want165 "" "$c"
+done
+# R3 round 1 on #168: the same classes, more spellings.
+# ${HOME} with an index or an @ operator, and an unbraced zsh modifier.
+for hp in '${HOME[0]}' '${HOME[@]}' '${HOME@P}' '${HOME@E}' '${HOME@L}' '$HOME:h' '$HOME:A'; do
+  want165 'a recursive rm of $HOME' "rm -rf $hp"
+done
+want165 "" 'rm -rf $HOMEDIR:h'
+want165 "" 'rm -rf $HOME:/tmp/x'
+# A quoted or backslashed call, and $FUNCNAME, run the function.
+for c in 'f(){ "f"|"f"& }; f' "f(){ 'f'|'f'& }; f" 'f(){ f|f& }; "f"' 'f(){ f|f& }; \f' 'f(){ $FUNCNAME|$FUNCNAME& }; f' \
+         'f(){ ${FUNCNAME}|${FUNCNAME[0]}& }; f' 'f(){ \f|\f& }; f'; do
+  want165 "a fork bomb" "$c"
+done
+# || and && run one after the other, and &> is a redirection: not a bomb.
+for c in 'fib(){ [ $1 -lt 2 ] && echo $1 || echo $(( $(fib $(($1-1))) + $(fib $(($1-2))) )); }; fib 10' \
+         'f(){ f && f; }; f' 'f(){ f || f; }; f' 'f(){ f &>/dev/null; f; }; f' 'f(){ f; f; }; f | cat' 'f(){ $FUNCNAME; }; f'; do
+  want165 "" "$c"
+done
+# >| is a redirection too.
+want165 "a raw write to a disk device" 'echo x >|/dev/dm-1'
+want165 "a raw write to a disk device" 'echo x >|/dev/disk2'
+want165 "a raw write to a disk device" 'echo x >| /dev/mapper/root'
+# cd options are not the directory; $(pwd), `pwd` and ~+ are $PWD.
+want165 "a recursive rm of . (in ~)" 'cd -P ~ && rm -rf .'
+want165 "a recursive rm of . (in ~)" 'cd -L ~ && rm -rf .'
+want165 "a recursive rm of . (in ~)" 'cd -- ~ && rm -rf .'
+want165 "a recursive rm of . (in ~)" 'cd -P -- ~ && rm -rf .'
+want165 'a recursive rm of $PWD (in ~)' 'cd ~ && rm -rf $(pwd)'
+want165 'a recursive rm of $PWD (in ~)' 'cd ~ && rm -rf "$(pwd)"'
+want165 'a recursive rm of $PWD (in ~)' 'cd ~ && rm -rf `pwd`'
+want165 'a recursive rm of $PWD (in ~)' 'cd ~ && rm -rf $(pwd -P)'
+want165 'a recursive rm of $PWD (in ~)' 'cd ~ && rm -rf ~+'
+want165 'a recursive rm of $PWD/ (in ~)' 'cd ~ && rm -rf ~+/'
+for c in 'cd -P ~/proj && rm -rf .' 'cd - && rm -rf .' 'cd ~/proj && rm -rf $(pwd)' 'cd ~ && rm -rf ~+/build' 'echo ~+' 'cd -P && echo hi'; do
   want165 "" "$c"
 done
 # Through the hook: an ask for the nesting, a deny for the rest, and the
