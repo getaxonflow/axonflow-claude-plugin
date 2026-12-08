@@ -2,6 +2,17 @@
 
 ## [Unreleased]
 
+## [1.16.2] - 2026-12-07
+
+A patch for self-hosted installs without `jq`: a line break in a Bash command could hide a second command from the local seatbelt, so `echo hi` followed by `rm -rf ~` on the next line ran. Without `jq` or `curl`, governance was also off with no message.
+
+### Fixed
+
+- **Without `jq`, the command is read as JSON, not line by line.** Escaped and raw line breaks, carriage returns and tabs (`\n`, `\r`, `\t`, `\uXXXX`) are decoded the way `jq` decodes them, so the seatbelt sees every command. The reader fails closed: any input that `jq` could read differently is denied, whatever the tool. That covers a second `"command"` or `"tool_name"` key, an escaped key or tool name, a raw control character inside a string, a bad escape, and a Bash call with no command. The read is linear in the input; any tool call over 8 MB, a Write included, is denied without `jq`.
+- **With `jq`, hook input that is not exactly one JSON object is denied** (for example, invalid JSON, or a second document after the first). Before, it was read as empty and the call ran.
+- **Self-hosted without `jq` or `curl` no longer runs silently.** Calls run with a warning that names the missing tool: once per session, then a short reminder every 20th call. The local safety floor still applies: the seatbelt, and with `jq` the config check and the local log (kind `missing_dependency`).
+- **No-`jq` messages keep their hyphens** (`seatbelt-off` in a deny was printed as `seatbeltoff`).
+
 ## [1.16.1] - 2026-12-07
 
 A patch for a fail-open in 1.16.0: one very long word could keep the PreToolUse hook busy past its 15-second timeout, after which Claude Code runs the call unchecked.
