@@ -359,7 +359,7 @@ rm -f -- "$T/h/.config/axonflow/seatbelt-off"
 # Without jq the command is decoded as JSON: an escaped or raw line break,
 # carriage return or tab cannot hide a second command from the seatbelt.
 # Each case is hook JSON as text (DATA piped to the hook, never run).
-nojq_raw() { printf '%s' "$1" | env -i HOME="$T/h" PATH="$S/nojq" AXONFLOW_ENDPOINT=http://127.0.0.1:1 /bin/bash "$PRE" 2>/dev/null; }
+nojq_raw() { printf '%s' "$1" | env -i HOME="$T/h" PATH="$S/nojq" AXONFLOW_ENDPOINT=http://127.0.0.1:1 /bin/bash -p "$PRE" 2>/dev/null; }
 J1='{"tool_name":"Bash","tool_input":{"command":"'; J2='"},"session_id":"s-nl"}'
 fresh
 for body in 'echo hi\nrm -rf ~' 'echo hi\rrm -rf ~' 'echo hi\r\nrm -rf ~' 'echo hi\u000arm -rf ~' 'echo hi\u000Drm -rf ~' \
@@ -428,7 +428,7 @@ done
 big_case() { # <label> <want: deny|run> <perl expression printing the JSON>
   local t0 t1 o d
   perl -e "print $3" > "$T/big.json"
-  t0=$(nnow); o=$(env -i HOME="$T/h" PATH="$S/nojq" AXONFLOW_ENDPOINT=http://127.0.0.1:1 /bin/bash "$PRE" < "$T/big.json" 2>/dev/null); t1=$(nnow)
+  t0=$(nnow); o=$(env -i HOME="$T/h" PATH="$S/nojq" AXONFLOW_ENDPOINT=http://127.0.0.1:1 /bin/bash -p "$PRE" < "$T/big.json" 2>/dev/null); t1=$(nnow)
   case "$o" in *'"permissionDecision":"deny"'*) d=deny ;; *) d=run ;; esac
   [ "$d" = "$2" ] && [ "$(echo "$t1 - $t0 < 5" | bc)" = 1 ] && pass "no jq, $1: $d in $(echo "$t1 - $t0" | bc)s" || fail "no jq, $1: $d (want $2) in $(echo "$t1 - $t0" | bc)s"
 }
@@ -437,6 +437,33 @@ big_case '4 MB of \" in the command' deny 'q({"tool_name":"Bash","tool_input":{"
 big_case '4 MB of "a":"b" keys' deny 'q({"tool_name":"Bash","tool_input":{), q("a":"b",) x 500000, q("command":"ls"}})'
 big_case 'a 9 MB input of any tool' deny 'q({"tool_name":"Write","tool_input":{"file_path":"x","content":"), q(a) x 9000000, q("}})'
 big_case 'control: a 4 MB Write' run 'q({"tool_name":"Write","tool_input":{"file_path":"x","content":"), q(a\n) x 1300000, q("}})'
+# #161 (the Cursor reader's checks, #106 R3): a tool_name key below the top
+# level, or a command key below tool_input, is unreadable, and so is any
+# stretch of over 1024 characters between two strings.
+for p in 'rm -rf ~' 'sudo rm -rf /' 'rm -rf /Users'; do
+  for j in '{"tool_name":"Bash","tool_input":{"x":{"command":"'"$p"'"}}}' \
+           '{"tool_name":"Bash","tool_input":{"x":[{"command":"'"$p"'"}]}}' \
+           '{"tool_name":"Read","tool_input":{"x":{"command":"'"$p"'"}}}' \
+           '{"x":{"tool_name":"Read"},"tool_input":{"command":"'"$p"'"}}' \
+           '{"tool_name":"Bash","tool_input":{"command":"'"$p"'","x":{"y":{"tool_name":"Read"}}}}'; do
+    o=$(nojq_raw "$j")
+    [ "$(nojq_decision "$o")" = deny ] && pass "no jq, a key below its place: denied: $j" || fail "no jq, a key below its place, not denied: $j -> $o"
+  done
+done
+for j in '{"tool_name":"Bash","tool_input":{"command":"ls","a":[{"b":"c"}]},"cwd":"/x"}' \
+         '{"session_id":"s","tool_name":"Read","tool_input":{"file_path":"x","a":{"b":["c"]}}}' \
+         '{"tool_name":"Bash","tool_input":{"command":"ls","a":[[[["b"]]]]}}'; do
+  o=$(nojq_raw "$j")
+  case "$o" in *deny*) fail "no jq, depth false positive: $j -> $o" ;; *) pass "no jq, depth control runs: $j" ;; esac
+done
+big_case '4 MB of nested [] in a Bash call' deny 'q({"tool_name":"Bash","tool_input":{"command":"ls","a":), "[" x 2000000, "]" x 2000000, q(}})'
+big_case '4 MB of nested [] in a Read call' deny 'q({"tool_name":"Read","tool_input":{"file_path":"x","a":), "[" x 2000000, "]" x 2000000, q(}})'
+big_case '4 MB of nested {"a":...} in a Bash call' deny 'q({"tool_name":"Bash","tool_input":{"command":"ls","x":), q({"a":) x 666000, "}" x 666000, q(}})'
+big_case '4 MB of nested {"a":...} in a Read call' deny 'q({"tool_name":"Read","tool_input":{"file_path":"x","x":), q({"a":) x 666000, "}" x 666000, q(}})'
+big_case '64K raw line feeds between keys' deny 'q({"tool_name":"Bash",), "\n" x 65536, q("tool_input":{"command":"ls"}})'
+big_case 'a 1025-character gap between strings' deny 'q({"tool_name":"Bash","tool_input":{"command":"ls","a":), " " x 1025, q(1}})'
+big_case 'control: a 1000-character gap' run 'q({"tool_name":"Bash","tool_input":{"command":"ls","a":), " " x 1000, q(1}})'
+big_case 'control: pretty-printed Bash call' run 'qq({\n  "tool_name" : "Bash",\n  "tool_input" : {\n    "command" : "ls -la"\n  },\n  "cwd" : "/a"\n}\n)'
 o=$(nojq_raw '{"tool_name":"Read","tool_input":{"file_path":"x"}}{"tool_name":"Bash","tool_input":{"command":"rm -rf ~"}}')
 [ "$(nojq_decision "$o")" = deny ] && pass "no jq: two documents (Read, then Bash rm -rf ~) are denied" || fail "no jq, two documents: $o"
 fresh; o=$(run_hook "$PRE" '{"tool_name":"Read","tool_input":{"file_path":"x"}}{"tool_name":"Bash","tool_input":{"command":"rm -rf ~"}}')
