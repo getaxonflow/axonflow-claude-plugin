@@ -195,15 +195,24 @@ _axonflow_plan_name() {
 }
 
 # _axonflow_rfc3339_ok <value>: 0 for a plain RFC 3339 timestamp with every
-# field in range (month 01-12, day 01-31, hour 00-23, minute and second
-# 00-59). The length (at most 40) is checked before the pattern, so a
-# server-sent value of any size never reaches the regex or the output.
+# field in range: month 01-12, a day that exists in that month (29 February
+# only in a leap year), hour 00-23, minute and second 00-59, and an offset of
+# 00-23 hours and 00-59 minutes. The length (at most 40) is checked before
+# the pattern, so a server-sent value of any size never reaches the regex or
+# the output.
 _axonflow_rfc3339_ok() {
-  local v="$1" re='^([0-9]{4})-([0-9]{2})-([0-9]{2})T([0-9]{2}):([0-9]{2}):([0-9]{2})(\.[0-9]{1,9})?(Z|[+-][0-9]{2}:[0-9]{2})$'
+  local v="$1" re='^([0-9]{4})-([0-9]{2})-([0-9]{2})T([0-9]{2}):([0-9]{2}):([0-9]{2})(\.[0-9]{1,9})?(Z|[+-]([0-9]{2}):([0-9]{2}))$'
   [ "${#v}" -le 40 ] || return 1
   [[ "$v" =~ $re ]] || return 1
-  local mo=$((10#${BASH_REMATCH[2]})) d=$((10#${BASH_REMATCH[3]})) h=$((10#${BASH_REMATCH[4]})) mi=$((10#${BASH_REMATCH[5]})) se=$((10#${BASH_REMATCH[6]}))
-  [ "$mo" -ge 1 ] && [ "$mo" -le 12 ] && [ "$d" -ge 1 ] && [ "$d" -le 31 ] && [ "$h" -le 23 ] && [ "$mi" -le 59 ] && [ "$se" -le 59 ]
+  local y=$((10#${BASH_REMATCH[1]})) mo=$((10#${BASH_REMATCH[2]})) d=$((10#${BASH_REMATCH[3]})) h=$((10#${BASH_REMATCH[4]})) mi=$((10#${BASH_REMATCH[5]})) se=$((10#${BASH_REMATCH[6]}))
+  local oh=$((10#${BASH_REMATCH[9]:-0})) om=$((10#${BASH_REMATCH[10]:-0})) dim
+  [ "$mo" -ge 1 ] && [ "$mo" -le 12 ] || return 1
+  case "$mo" in
+    2) if [ $((y % 4)) -eq 0 ] && { [ $((y % 100)) -ne 0 ] || [ $((y % 400)) -eq 0 ]; }; then dim=29; else dim=28; fi ;;
+    4|6|9|11) dim=30 ;;
+    *) dim=31 ;;
+  esac
+  [ "$d" -ge 1 ] && [ "$d" -le "$dim" ] && [ "$h" -le 23 ] && [ "$mi" -le 59 ] && [ "$se" -le 59 ] && [ "$oh" -le 23 ] && [ "$om" -le 59 ]
 }
 
 # _axonflow_plan_resumes_at <limit_type> <period_resets_at>: the period reset
@@ -314,7 +323,9 @@ axonflow_handle_envelope_response() {
   # is set — use a short cooldown so we don't hammer the agent on retries.
   _axonflow_ensure_cache_dir
   local deadline_epoch=""
-  if [ -n "$resets_at" ] && [ "$resets_at" != "null" ]; then
+  # Only a checked timestamp is parsed: an unchecked value can be any size,
+  # and the date conversion is slow on a long one (bash 3.2).
+  if _axonflow_rfc3339_ok "$resets_at"; then
     deadline_epoch=$(_axonflow_iso8601_to_epoch "$resets_at" || true)
   fi
   if [ -z "$deadline_epoch" ] && [ -f "$headers_file" ]; then
