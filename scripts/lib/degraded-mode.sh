@@ -1131,12 +1131,35 @@ axonflow_payment_reminder() {
   printf '%s' "AxonFlow governance is still OFF (no active Hosted plan). Complete checkout: ${AXONFLOW_HOSTED_PORTAL_URL}"
 }
 
+# axonflow_limit_resume_text <limit_type> <deadline_epoch>: when governance
+# resumes. The plan's period reset from the envelope when the upgrade-prompt
+# handler validated one (AXONFLOW_LIMIT_RESUMES_AT), the stamp's deadline
+# otherwise.
+axonflow_limit_resume_text() {
+  if [ -n "${AXONFLOW_LIMIT_RESUMES_AT:-}" ]; then
+    printf '%s' "$AXONFLOW_LIMIT_RESUMES_AT"
+  else
+    axonflow_limit_reset_text "$1" "$2"
+  fi
+}
+
+# The limit warning names the Hosted plan when the server's envelope did
+# (AXONFLOW_LIMIT_PLAN, sanitised by scripts/upgrade-prompt.sh); without it (an
+# older server) the earlier wording is kept.
 axonflow_limit_message() {
   local type="$1" deadline="$2"
+  if [ -n "${AXONFLOW_LIMIT_PLAN:-}" ]; then
+    printf '%s' "AxonFlow: your ${AXONFLOW_LIMIT_PLAN} plan reached its limit ($(axonflow_limit_fact_plain "$type")). AxonFlow is not governing calls until $(axonflow_limit_resume_text "$type" "$deadline") or an upgrade: ${AXONFLOW_LIMIT_UPGRADE_LINK:-https://getaxonflow.com/saas-pricing/}. Tool calls are allowed, except a local catastrophic-command check, and they are logged locally to ${AXONFLOW_DEGRADED_LOG}."
+    return 0
+  fi
   printf '%s' "AxonFlow governance is OFF until $(axonflow_limit_reset_text "$type" "$deadline"): $(axonflow_limit_fact_plain "$type"). Tool calls are allowed, except a local catastrophic-command check, and they are logged locally to ${AXONFLOW_DEGRADED_LOG}."
 }
 
 axonflow_limit_reminder() {
+  if [ -n "${AXONFLOW_LIMIT_PLAN:-}" ]; then
+    printf '%s' "AxonFlow governance is still OFF until $(axonflow_limit_resume_text "$1" "$2") or an upgrade (your ${AXONFLOW_LIMIT_PLAN} plan reached its limit)."
+    return 0
+  fi
   printf '%s' "AxonFlow governance is still OFF until $(axonflow_limit_reset_text "$1" "$2") ($(printf '%s' "$1" | tr -cd 'a-z_' | cut -c1-40))."
 }
 
