@@ -2,6 +2,28 @@
 
 ## [Unreleased]
 
+## [1.16.3] - 2026-12-09
+
+The local seatbelt now catches more catastrophic commands: relative targets in the directory Claude Code runs in, a glob that matches every dotfile in the home directory, deeply nested shells and fork bombs under any name. A Hosted limit warning names the plan.
+
+### Fixed
+
+- **Relative targets are read from the directory the session runs in (#166).** With Claude Code in `~`, `rm -rf .`, `rm -rf *`, `rm -rf $PWD`, `find . -not -name '*.pyc' -delete`, `ls | xargs rm -rf` and `rsync -a --delete empty/ .` ran. They are now denied, and so are `rm -rf ..` in `~/x` and `chmod -R 777 .` in `/`. A `cd` in the command is followed from that directory. Only a plain absolute directory of printable ASCII is used; anything else leaves the directory unknown, as before.
+- **A glob made only of wildcards, classes and dots counts as a directory's contents (#172).** In `~`, `rm -rf .[!.]*` deletes every dotfile and dot-directory (`.ssh`, `.config`, `.gnupg`), and it ran. It is now denied, the same as `rm -rf *`, and so are `.??*`, `..?*`, `?*`, `[a-z]*` and `[[:alpha:]]*`, wherever `*` is already checked (`rm`, recursive `chmod` and `chown`, `xargs rm`, `find -delete`, `rsync --delete`). A pattern with a literal part, such as `*.pyc` or `.[!.]*.log`, is not affected.
+- **More seatbelt gaps are closed (#165):**
+  - a shell nested more than three levels deep (`sh -c sh -c sh -c sh -c ...`) is asked, never allowed;
+  - a trailing backslash (`rm -rf ~\`) no longer hides the target;
+  - `${HOME}` with an operator, a substring or a zsh modifier (`${HOME%/}`, `${HOME:0}`, `${HOME:h}`) reads as the home directory, in the seatbelt and the config check;
+  - a fork bomb under any function name is denied;
+  - `dd` or a redirect to `/dev/mapper/*` or `/dev/dm-*` is denied;
+  - relative targets after a `cd` (`cd ~/x && rm -rf ..`, `cd ~; rm -rf $PWD`) are read from that directory.
+- **Without `jq`, a `tool_name` key below the top level, a `command` key below `tool_input`, or a stretch of over 1024 characters between two strings is unreadable, so the call is denied (#161).** This now applies to every tool, not only Bash. With `jq` nothing changes.
+- **Telemetry on Windows Git Bash sends a real instance id (#139).** Every Windows install reported the one id `unknown`; a new id is now always a random UUID, and a stored `unknown` is replaced.
+
+### Changed
+
+- **A Hosted limit warning names the plan.** When the server names the plan, the limit line and the degraded-mode warning say which plan reached its limit, when governance resumes and where to upgrade. Server values are never printed as sent: the plan name keeps only letters, digits and single spaces (at most 40 characters), the resume time is printed only as an RFC 3339 timestamp, and the upgrade link only when it is an `https` link on `getaxonflow.com` (otherwise the pricing page). Over a Hosted request limit the call still runs, with the warning and the local seatbelt; a self-hosted agent keeps its deny.
+
 ## [1.16.2] - 2026-12-07
 
 A patch for self-hosted installs without `jq`: a line break in a Bash command could hide a second command from the local seatbelt, so `echo hi` followed by `rm -rf ~` on the next line ran. Without `jq` or `curl`, governance was also off with no message.
