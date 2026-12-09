@@ -385,13 +385,14 @@ for s in '{"command":"x' '{"command":5}' '{"command":"a\qb"}' '{"command":"a\u00
   [ "$r" = "BAD " ] && pass "unreadable JSON: $(printf '%s' "$s" | od -c | head -1 | cut -c9-70)" || fail "decoder read: $s -> $r"
 done
 r=$(jdec '{"command":"a\"b\\c\/d\u0041\u00e9"}')
-[ "${r:0:4}" = "OK  " ] && [ "${r:69}" = "a\"b\\c/dA?" ] && pass "the decoder reads quotes, backslashes, slashes and \\u escapes" || fail "decoder: $r"
+[ "${r:0:4}" = "OK  " ] && [ "${r:70}" = "a\"b\\c/dA?" ] && pass "the decoder reads quotes, backslashes, slashes and \\u escapes" || fail "decoder: $r"
 r=$(jdec '{"command":"a\u000db\rc"}')
-[ "${r:69}" = "a
+[ "${r:70}" = "a
 b
-c" ] && pass "\\u000d and \\r decode to a line break" || fail "carriage return decoded as: $(printf '%s' "${r:69}" | od -c | head -1)"
+c" ] && pass "\\u000d and \\r decode to a line break" || fail "carriage return decoded as: $(printf '%s' "${r:70}" | od -c | head -1)"
 r=$(jdec '{"tool_name":"Bash","tool_input":{"command":"ls"}}')
-[ "${r:0:4}" = "OK  " ] && [ "$(printf '%s' "${r:4:64}" | tr -d ' ')" = Bash ] && [ "${r:69}" = ls ] && pass "the reader gives the tool name and the command" || fail "reader: $r"
+[ "${r:0:4}" = "OK  " ] && [ "$(printf '%s' "${r:4:64}" | tr -d ' ')" = Bash ] && [ "${r:69:1}" = "
+" ] && [ "${r:70}" = ls ] && pass "the reader gives the tool name and the command" || fail "reader: $r"
 
 # R3 round 2 of #154: shapes a jq reading takes differently are unreadable,
 # and unreadable denies. Each with three payloads, as hook JSON DATA.
@@ -1505,6 +1506,87 @@ TIMED_MAX=4 timed ask "#165: a command ending in 60001 backslashes" "echo x$(rep
 # Over-read, on the safe side: the quote-dropping reading of a nested script
 # does not follow its cd, so .. is read from the outer directory.
 want165 "a recursive rm of .. (in ~/a)" 'cd ~/a && bash -c "cd b && rm -rf .."'
+
+echo "--- #166: relative targets are read from the hook input's cwd (the directory the call runs in) ---"
+sb166() { # <cwd> <command>: the seatbelt's reason with that cwd, empty when allowed; both readers must agree
+  local a b ja jb
+  # The JSON is built here, not inside the bash -c string (as in sb165).
+  ja=$(jq -cn --arg c "$2" '{command: $c}'); jb=$(jq -cn --arg c "$2" --arg d "$1" '{tool_name: "Bash", tool_input: {command: $c}, cwd: $d}')
+  a=$(HOME="$HOME_FOR_LIB" bash -c '. "$1"; axonflow_catastrophic_reason Bash "$2" "$3"' _ "$LIB" "$ja" "$1")
+  b=$(HOME="$HOME_FOR_LIB" bash -c '. "$1"; axonflow_catastrophic_reason_nojq "$2"' _ "$LIB" "$jb")
+  [ "$a" = "$b" ] || { printf 'READERS DIFFER: jq=%s nojq=%s' "$a" "$b"; return; }
+  printf '%s' "$a"
+}
+want166() { # <expected reason> <cwd> <command>
+  local r; r=$(sb166 "$2" "$3")
+  [ "$r" = "$1" ] && pass "#166: in $2: $3 -> ${r:-allowed}" || fail "#166: in $2: $3: got '${r}', want '${1}'"
+}
+H=$HOME_FOR_LIB
+want166 "a recursive rm of . (in ~)" "$H" 'rm -rf .'
+want166 "a recursive rm of * (in ~)" "$H" 'rm -rf *'
+want166 'a recursive rm of $PWD (in ~)' "$H" 'rm -rf $PWD'
+want166 "a recursive rm of .. (in $H/x)" "$H/x" 'rm -rf ..'
+want166 "a recursive rm of ../.. (in $H/x/y)" "$H/x/y" 'rm -rf ../..'
+want166 "a recursive chmod of . (in /)" / 'chmod -R 777 .'
+want166 "a recursive rm of usr (in /)" / 'rm -rf usr'
+want166 "a recursive rm of someone (in /Users)" /Users 'rm -rf someone'
+want166 "a find that deletes under . (in ~)" "$H" "find . -not -name '*.pyc' -delete"
+want166 "a recursive rm of . (in ~) (through xargs)" "$H" 'ls | xargs rm -rf'
+want166 "an rsync --delete into . (in ~)" "$H" 'rsync -a --delete empty/ .'
+want166 "a recursive rm of . (in $H)" "$H/proj" 'cd .. && rm -rf .'
+want166 "a recursive rm of . (in ~)" "$H/./proj/.." 'rm -rf .'
+for dc in "/tmp/x/y|rm -rf .." "$H/proj|rm -rf *" "$H|rm -rf ./node_modules" "$H|find . -name '*.pyc' -delete" "$H|chown -R me ./x" \
+          "/|rm -rf tmp/x" "$H|cd /tmp/x && rm -rf ." "$H/proj|cd .. && rm -rf proj" \
+          "proj|rm -rf .." "~|rm -rf ." '$HOME|rm -rf *' "~/x|rm -rf .." "|rm -rf ." "/Users/*|rm -rf ." "/Users/axf-t?st-user|rm -rf ." "$(printf '/Users/axf-t\303\251st|rm -rf .')" "$H/../$(printf 'x%.0s' $(seq 4100))|rm -rf .."; do
+  want166 "" "${dc%%|*}" "${dc#*|}"
+done
+# R3 round 1 on #171: raw hook JSON, the cwd read as the hook reads it with
+# jq. The 4096-byte cap is on the decoded name in both readers, and \b and
+# \f are control bytes in both (so neither takes the name).
+sbraw() { # <hook json>
+  local a b
+  # The jq reads are here, not inside the bash -c string (as in sb165).
+  a=$(HOME="$HOME_FOR_LIB" bash -c '. "$1"; axonflow_catastrophic_reason Bash "$2" "$3"' _ "$LIB" "$(printf '%s' "$1" | jq -c '.tool_input')" "$(printf '%s' "$1" | jq -r '.cwd | strings | select(index("\n") == null)')")
+  b=$(HOME="$HOME_FOR_LIB" bash -c '. "$1"; axonflow_catastrophic_reason_nojq "$2"' _ "$LIB" "$1")
+  [ "$a" = "$b" ] || { printf 'READERS DIFFER: jq=%s nojq=%s' "$a" "$b"; return; }
+  printf '%s' "$a"
+}
+wantraw() { # <expected reason> <label> <cwd as JSON string text> <command>
+  local r; r=$(sbraw "{\"tool_name\":\"Bash\",\"tool_input\":{\"command\":\"$4\"},\"cwd\":\"$3\"}")
+  [ "$r" = "$1" ] && pass "#166 raw: $2 -> ${r:-allowed}" || fail "#166 raw: $2: got '${r}', want '${1}'"
+}
+SL2100=$(printf '\\/%.0s' $(seq 2100)); SL4097=$(printf '\\/%.0s' $(seq 4097))
+wantraw "a recursive rm of . (in ~)" 'cwd of 2100 \/ then Users\/axf-test-user (4220 bytes raw, 2119 decoded)' "${SL2100}Users\\/axf-test-user" 'rm -rf .'
+wantraw "" 'cwd of 4097 \/ (4097 bytes decoded)' "$SL4097" 'rm -rf .'
+wantraw "" 'cwd ending in \b' '/Users/axf-test-user\b' 'rm -rf ..'
+wantraw "" 'cwd ending in /\f' '/Users/axf-test-user/\f' 'rm -rf ..'
+wantraw "" 'cwd ending in \u0008' '/Users/axf-test-user\u0008' 'rm -rf ..'
+wantraw "a recursive rm of .. (in /Users/axf-test-user/x)" 'cwd with \/ and x' '\/Users\/axf-test-user\/x' 'rm -rf ..'
+# The no-jq reader takes only a plain top-level cwd, with the same rules.
+r=$(jdec '{"tool_name":"Bash","cwd":"\/Users\/x","tool_input":{"command":"ls"}}')
+[ "${r:0:4}" = "OK  " ] && [ "$(printf '%s' "${r:69}" | head -1)" = /Users/x ] && pass "#166 reader: the top-level cwd, decoded" || fail "#166 reader: $r"
+r=$(jdec '{"tool_name":"Bash","cwd":"/a","cwd":"/b","tool_input":{"command":"ls"}}')
+[ "$r" = "BAD " ] && pass "#166 reader: a second top-level cwd is unreadable" || fail "#166 reader, two cwd keys: $r"
+r=$(jdec '{"tool_name":"Bash","c\u0077d":"/a","tool_input":{"command":"ls"}}')
+[ "$r" = "BAD " ] && pass "#166 reader: an escaped cwd key is unreadable" || fail "#166 reader, escaped cwd key: $r"
+r=$(jdec '{"tool_name":"X","cwd":"/a","tool_input":{"cwd":"/b","command":"ls"}}')
+[ "${r:0:4}" = "OK  " ] && [ "$(printf '%s' "${r:69}" | head -1)" = /a ] && pass "#166 reader: a nested cwd is not the hook's and is not read" || fail "#166 reader, nested cwd: $r"
+r=$(jdec '{"tool_name":"Bash","cwd":5,"tool_input":{"command":"ls"}}')
+[ "${r:0:4}" = "OK  " ] && [ "${r:69:1}" = "
+" ] && pass "#166 reader: a cwd that is not a string is no directory" || fail "#166 reader, numeric cwd: $r"
+r=$(jdec '{"tool_name":"Bash","cwd":"/a\nb","tool_input":{"command":"ls"}}')
+[ "${r:0:4}" = "OK  " ] && [ "${r:69:1}" = "
+" ] && [ "${r:70}" = ls ] && pass "#166 reader: a cwd with a line break is no directory" || fail "#166 reader, cwd with a line break: $r"
+r=$(jdec '{"tool_name":"Bash","cwd":"/a\qb","tool_input":{"command":"ls"}}')
+[ "$r" = "BAD " ] && pass "#166 reader: a bad escape in the cwd is unreadable" || fail "#166 reader, bad escape: $r"
+# Through the hook, with jq and without.
+cwd_json() { jq -cn --arg c "$1" --arg d "$2" '{tool_name: "Bash", tool_input: {command: $c}, session_id: "s-166", cwd: $d}'; }
+for c in 'rm -rf .' 'rm -rf *' 'find . -delete'; do
+  fresh; [ "$(decision "$(run_hook "$PRE" "$(cwd_json "$c" "$T/h")")")" = deny ] && pass "#166 hook denies in the home directory: $c" || fail "#166 hook did not deny in the home directory: $c"
+  fresh; [ "$(nojq_decision "$(printf '%s' "$(cwd_json "$c" "$T/h")" | env -i HOME="$T/h" PATH="$S/nojq" /bin/bash "$PRE" 2>/dev/null)")" = deny ] && pass "#166 hook, no jq, denies in the home directory: $c" || fail "#166 hook, no jq, did not deny: $c"
+done
+fresh; mkdir -p "$T/h/proj"; [ "$(decision "$(run_hook "$PRE" "$(cwd_json 'rm -rf *' "$T/h/proj")")")" != deny ] && pass "#166 hook: rm -rf * in a project runs" || fail "#166 hook denied rm -rf * in a project"
+fresh; [ "$(decision "$(run_hook "$PRE" "$(jq -cn '{tool_name: "Bash", tool_input: {command: "rm -rf ."}, session_id: "s-166", cwd: 5}')")")" != deny ] && pass "#166 hook: a numeric cwd is no directory" || fail "#166 hook: numeric cwd denied"
 
 echo "--- redaction ---"
 for c in 'curl -H "X-Api-Key: 9f8e7d6c5b4a39281706" x' 'mysql -u root --password S3cretPassw0rd' 'mysql -pS3cretPassw0rd' \

@@ -170,6 +170,22 @@ _axonflow_in_cwd_protected() {
   _axonflow_protected_target "$_AXF_NP"
 }
 
+# _axonflow_start_cwd_v <dir>: the directory the call runs in, from the hook
+# input's cwd, as the start for _AXONFLOW_CWD. Only a plain absolute path is
+# taken: at most 4096 bytes, printable ASCII, no glob character. Anything
+# else (empty, relative, a line break, a name the no-jq reader decodes as
+# "?") leaves the directory unknown, the same with jq and without.
+_axonflow_start_cwd_v() {
+  local d="$1" LC_ALL=C
+  case "$d" in /*) ;; *) return 0 ;; esac
+  [ "${#d}" -le 4096 ] || return 0
+  case "$d" in *[!\ -~]*|*[\*\?\[]*) return 0 ;; esac
+  if _axonflow_norm_path_v "$d"; then
+    _AXONFLOW_CWD="$_AXF_NP"; _AXONFLOW_CWD_SHOWN="$_AXF_NP"
+    [ -z "${HOME:-}" ] || [ "$_AXF_NP" != "${HOME%/}" ] || _AXONFLOW_CWD_SHOWN="~"
+  fi
+}
+
 # _axonflow_cd_v <arg>: follows `cd <arg>` (a bare cd goes home): sets
 # _AXONFLOW_CWD to the absolute directory, and _AXONFLOW_CWD_SHOWN to it as
 # written (~, /Users, ~/x) for the reason. A directory that cannot be known
@@ -856,7 +872,7 @@ _axonflow_catastrophic_reason_depth() {
   # The directory a cd earlier in the command went to (_axonflow_cd_v): a
   # nested shell starts in its caller's, and its own cd does not leak back.
   local _AXONFLOW_CWD="${_AXONFLOW_CWD:-}" _AXONFLOW_CWD_SHOWN="${_AXONFLOW_CWD_SHOWN:-}"
-  [ "$depth" != 0 ] || { _AXONFLOW_CWD=""; _AXONFLOW_CWD_SHOWN=""; }
+  [ "$depth" != 0 ] || { _AXONFLOW_CWD=""; _AXONFLOW_CWD_SHOWN=""; _axonflow_start_cwd_v "${3:-}"; }
   # Past the config check's size budget, the hook asks (AXONFLOW_SLOW_RULE).
   if [ "${#cmd}" -gt "$AXONFLOW_CHECK_MAX_BYTES" ]; then printf '%s' "$AXONFLOW_SLOW_RULE"; return 0; fi
   if [ "$depth" = 0 ] && _axonflow_size_over "$cmd" >/dev/null; then printf '%s' "$AXONFLOW_SLOW_RULE"; return 0; fi
@@ -1032,14 +1048,15 @@ EOF
   return 1
 }
 
-# axonflow_catastrophic_reason <tool_name> <tool_input_json>: prints the
-# reason and returns 0 when the call is catastrophic. Only Bash is checked.
+# axonflow_catastrophic_reason <tool_name> <tool_input_json> [cwd]: prints
+# the reason and returns 0 when the call is catastrophic. Only Bash is
+# checked. cwd is the hook input's (relative targets are read from it).
 axonflow_catastrophic_reason() {
   local tool="$1" input="$2" cmd
   [ "$tool" = "Bash" ] || return 1
   cmd=$(printf '%s' "$input" | jq -r '.command // empty' 2>/dev/null) || return 1
   [ -n "$cmd" ] || return 1
-  _axonflow_catastrophic_reason_depth 0 "$cmd"
+  _axonflow_catastrophic_reason_depth 0 "$cmd" "${3:-}"
 }
 
 # axonflow_catastrophic_reason_nojq <hook_input_json>: the same check when jq
@@ -1064,24 +1081,29 @@ axonflow_catastrophic_reason_nojq() {
   if [ "${r:0:4}" = "BIG " ]; then printf '%s' "$AXONFLOW_SLOW_RULE"; return 0; fi
   # A shell call with no command it can read is denied too.
   if [ "${r:0:4}" = NONE ]; then printf '%s' "a command that cannot be read without jq"; return 0; fi
-  cmd="${r:69}"
+  local rest="${r:69}" cwd
+  cwd="${rest%%$'\n'*}"; cmd="${rest#*$'\n'}"
   [ -n "$cmd" ] || return 1
-  _axonflow_catastrophic_reason_depth 0 "$cmd"
+  _axonflow_catastrophic_reason_depth 0 "$cmd" "$cwd"
 }
 
 # _axonflow_json_command: stdin is hook JSON. One pass over every string in
 # it, reading which strings are keys. It prints a 4-character status, then
 # (unless BAD) the tool name in 64 characters (space-padded, "?" when
-# longer), a newline and, for OK, the value of the "command" key decoded the
-# way jq would (\n \t \" \\ \/ \b \f and \uXXXX; \r is read as a line break,
-# so a carriage return cannot hide a second command).
+# longer), a newline and, for OK, the top-level "cwd" (the directory the call
+# runs in; empty when there is none, it is not a string, it is over 4096
+# bytes once decoded or it holds a line break), a newline and the value of the "command"
+# key, both decoded the way jq would (\n \t \" \\ \/ \b \f and \uXXXX; \r is
+# read as a line break, so a carriage return cannot hide a second command).
 #   "OK  "  one "command" key, its value a string read for sure;
 #   "NONE"  no "command" key;
 #   "BIG "  the input is over AXONFLOW_CHECK_MAX_CMD_BYTES + 4096: the
 #           command is not decoded (the caller denies a shell call);
 #   "BAD "  anything that a jq reading could take differently: a second
 #           "command" or "tool_name" key anywhere (jq takes the last; this
-#           reader cannot tell which is .tool_input's), a backslash in any key
+#           reader cannot tell which is .tool_input's), a second top-level
+#           "cwd" key (a "cwd" deeper down is not the hook's and is not
+#           read), a backslash in any key
 #           or in the tool name (escaped letters), a raw control character in
 #           any string (invalid JSON, which a line-based reader would split),
 #           a value that is not a string, an unclosed string, an unknown
@@ -1095,6 +1117,35 @@ _axonflow_json_command() {
   function bad() { printf "BAD "; done = 1; exit }
   # A part that ends in an odd run of backslashes escapes the quote after it.
   function esc(x) { return match(x, /\\+$/) && RLENGTH % 2 == 1 }
+  # A short JSON string body decoded as the command is below (the cwd: at
+  # most 6 x 4096 + 6 raw bytes, so joining is cheap), except that \b and \f
+  # are their control bytes, as with jq (the cwd rule then refuses them).
+  function dec(x,   r, k, m, e, ch, v, jj, h) {
+    r = ""; m = length(x); k = 1
+    while (k <= m) {
+      ch = substr(x, k, 1)
+      if (ch != "\\") { r = r ch; k++; continue }
+      e = substr(x, k + 1, 1)
+      if (e == "n" || e == "r") ch = "\n"
+      else if (e == "t") ch = "\t"
+      else if (e == "\"" || e == "\\" || e == "/") ch = e
+      else if (e == "b") ch = "\010"
+      else if (e == "f") ch = "\014"
+      else if (e == "u") {
+        v = 0
+        for (jj = 2; jj <= 5; jj++) {
+          h = index("0123456789abcdef", tolower(substr(x, k + jj, 1)))
+          if (!h) bad()
+          v = v * 16 + h - 1
+        }
+        if (v == 0) bad()
+        ch = (v == 13) ? "\n" : (v < 128 ? sprintf("%c", v) : "?")
+        k += 4
+      } else bad()
+      r = r ch; k += 2
+    }
+    return r
+  }
   {
     tot += length($0) + 1
     if (!instr) {
@@ -1111,12 +1162,15 @@ _axonflow_json_command() {
         # one: unreadable.
         if (skey == "command") { if (sdepth > 2) bad(); nc++; if (full) capc = 1; else cbad = 1 }
         else if (skey == "tool_name") { if (sdepth > 1) bad(); nt++; if (full) capt = 1; else tbad = 1 }
+        # The hook cwd is a top-level key; a value that is not a string is
+        # not a directory (the jq strings filter drops it too).
+        else if (skey == "cwd" && sdepth == 1) { nw++; if (full) capw = 1 }
       }
       # The depth of the next string: brackets in the text between strings.
       g = $0; depth += gsub(/[{[]/, "", g); g = $0; depth -= gsub(/[]}]/, "", g)
       sdepth = depth
       havestr = 0; instr = 1; lastout = 1; sbs = 0; skey = ""; slen = 0; cont = 0
-      cap = capc ? "c" : (capt ? "t" : ""); capc = 0; capt = 0
+      cap = capc ? "c" : (capt ? "t" : (capw ? "w" : "")); capc = 0; capt = 0; capw = 0
       next
     }
     # Inside a string.
@@ -1127,6 +1181,7 @@ _axonflow_json_command() {
     if (slen <= 9) skey = skey (cont ? "\"" : "") $0
     if (cap == "c" && tot <= lim) cmd = cmd (cont ? "\"" : "") $0
     if (cap == "t") { if (sbs) tbad = 1; if (length(tool) <= 64) tool = tool $0 }
+    if (cap == "w" && length(wd) <= 24582) wd = wd (cont ? "\"" : "") $0
     if (esc($0)) { cont = 1; next }
     instr = 0; havestr = 1
   }
@@ -1134,11 +1189,16 @@ _axonflow_json_command() {
     if (done) exit
     # Valid hook JSON ends outside a string, with a closing brace.
     if (!lastout) bad()
-    if (nc > 1 || nt > 1 || tbad) bad()
+    if (nc > 1 || nt > 1 || nw > 1 || tbad) bad()
     if (length(tool) > 64) tool = "?"
     if (!nc) { printf "NONE%-64s\n", tool; exit }
     if (cbad) bad()
     if (tot > lim) { printf "BIG %-64s\n", tool; exit }
+    # The cwd, decoded before anything is printed (a bad escape is BAD).
+    # The 4096-byte cap is on the decoded name, as with jq: up to 6 x 4096 + 6
+    # raw bytes are kept (one escape is at most 6).
+    w = (length(wd) > 24582) ? "" : dec(wd)
+    if (index(w, "\n") || length(w) > 4096) w = ""
     n = split(cmd, c, ""); i = 1; p = 0
     while (i <= n) {
       ch = c[i]
@@ -1161,7 +1221,7 @@ _axonflow_json_command() {
       } else bad()
       o[++p] = ch; i += 2
     }
-    printf "OK  %-64s\n", tool
+    printf "OK  %-64s\n%s\n", tool, w
     for (j = 1; j <= p; j++) printf "%s", o[j]
   }'
 }
