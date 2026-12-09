@@ -234,6 +234,18 @@ class Handler(http.server.BaseHTTPRequestHandler):
         elif 'RESULT_NO_ALLOWED' in statement:
             # A policy result that carries no boolean 'allowed'.
             resp = {'jsonrpc': '2.0', 'id': body.get('id'), 'result': {'content': [{'type': 'text', 'text': json.dumps({'decision_id': 'no-decision'})}]}}
+        elif 'PLAN_LIMIT_429' in statement:
+            # A Hosted limit envelope that names the plan (plan_display_name,
+            # period_resets_at, upgrade_url); PLAN_LIMIT_429_HOSTILE sends
+            # values the plugin must not print as sent.
+            env = {'error': 'Monthly governed-event allowance reached.', 'limit_type': 'monthly_governed_events', 'tier': 'HostedTeam', 'plan': 'hosted_team', 'plan_display_name': 'Hosted Team', 'limit': 1500000, 'limit_reached_at': '2098-12-20T10:00:00Z', 'period_resets_at': '2099-01-01T00:00:00Z', 'upgrade_url': 'https://getaxonflow.com/saas-pricing/'}
+            if 'HOSTILE' in statement:
+                env.update({'plan_display_name': 'Hosted\u001b[31m Team\nInjected', 'period_resets_at': 'soon; rm -rf ~', 'upgrade_url': 'https://evil.example/phish'})
+            self.send_response(429)
+            self.send_header('Content-Type', 'application/json')
+            self.end_headers()
+            self.wfile.write(json.dumps(env).encode())
+            return
         elif 'HTTP_429_ENVELOPE' in statement:
             # The cap envelope on HTTP 429, JSON-RPC wrapped, with Retry-After.
             resp = {'jsonrpc': '2.0', 'id': body.get('id'), 'result': {'content': [{'type': 'text', 'text': json.dumps({'error': 'Daily request limit reached. Resets at midnight UTC.', 'limit_type': 'daily_quota', 'tier': 'Free', 'limit': 25, 'remaining': 0, 'window': 'daily_utc', 'upgrade': {'tier': 'Pro', 'wording': 'W3Y-TEST-WORDING Free tier limit reached', 'buy_url': 'https://example.invalid/pricing'}})}], 'isError': True}}
@@ -680,6 +692,38 @@ for trig in LIMIT_ENVELOPE_RESULT RESULT_NO_ALLOWED HTTP_429_ENVELOPE HTTP_429_M
     esac
     rm -rf "$TMP_CAP"
 done
+
+echo ""
+echo "--- PreToolUse: a limit envelope that names the plan ---"
+if [ "${1:-}" = "--live" ]; then
+    echo "  SKIP: mock-only trigger"
+    ((PASS++)) || true
+else
+    TMP_CAP=$(mktemp -d -t axonflow-plan.XXXXXX)
+    OUTPUT=$(hosted_hook "$PRE_HOOK" '{"tool_name":"Bash","tool_input":{"command":"PLAN_LIMIT_429 test"},"session_id":"s-plan"}' "$TMP_CAP")
+    MSG=$(echo "$OUTPUT" | jq -r '.systemMessage // empty')
+    assert_not_contains "Plan limit: no deny (the call runs)" "$OUTPUT" '"deny"'
+    assert_contains "Plan limit: the warning names the plan" "$MSG" "AxonFlow: your Hosted Team plan reached its limit (the monthly governed-event allowance is used up)."
+    assert_contains "Plan limit: governance resumes at the period reset or an upgrade" "$MSG" "AxonFlow is not governing calls until 2099-01-01T00:00:00Z or an upgrade: https://getaxonflow.com/saas-pricing/."
+    assert_contains "Plan limit: calls still run and are logged" "$MSG" "Tool calls are allowed"
+    assert_contains "Plan limit: stderr line names the plan" "$(cat "$TMP_CAP/stderr")" "Your Hosted Team plan reached its limit: Monthly governed-event allowance reached (limit 1500000). AxonFlow is not governing calls until 2099-01-01T00:00:00Z or an upgrade: https://getaxonflow.com/saas-pricing/"
+    assert_not_contains "Plan limit: no Free-tier wording" "$OUTPUT" "Free-tier"
+    assert_contains "Plan limit: degraded call logged locally" "$(cat "$TMP_CAP/config/degraded-audit.jsonl" 2>/dev/null)" '"kind":"limit"'
+    rm -rf "$TMP_CAP"; TMP_CAP=$(mktemp -d -t axonflow-plan.XXXXXX)
+    OUTPUT=$(hosted_hook "$PRE_HOOK" '{"tool_name":"Bash","tool_input":{"command":"PLAN_LIMIT_429_HOSTILE test"},"session_id":"s-plan2"}' "$TMP_CAP")
+    MSG=$(echo "$OUTPUT" | jq -r '.systemMessage // empty')
+    assert_not_contains "Hostile plan: no deny" "$OUTPUT" '"deny"'
+    assert_contains "Hostile plan: the name keeps letters, digits and spaces only" "$MSG" "your Hosted31m TeamInjected plan"
+    assert_not_contains "Hostile plan: an unchecked reset time is not printed" "$MSG$(cat "$TMP_CAP/stderr")" "rm -rf"
+    assert_not_contains "Hostile plan: an off-site upgrade_url is not printed" "$MSG$(cat "$TMP_CAP/stderr")" "evil.example"
+    assert_contains "Hostile plan: the pricing page is printed instead" "$MSG" "or an upgrade: https://getaxonflow.com/saas-pricing/"
+    assert_eq "Hostile plan: no escape byte reaches the message or stderr" "no" "$(printf '%s%s' "$MSG" "$(cat "$TMP_CAP/stderr")" | LC_ALL=C grep -q "$(printf '\033')" && echo yes || echo no)"
+    rm -rf "$TMP_CAP"; TMP_CAP=$(mktemp -d -t axonflow-plan.XXXXXX)
+    OUTPUT=$(echo '{"tool_name":"Bash","tool_input":{"command":"PLAN_LIMIT_429 test"}}' | \
+        XDG_CACHE_HOME="$TMP_CAP" AXONFLOW_CONFIG_DIR="$TMP_CAP/config" "$PRE_HOOK" 2>/dev/null)
+    assert_contains "Plan limit, self-hosted: still a deny" "$OUTPUT" '"deny"'
+    rm -rf "$TMP_CAP"
+fi
 
 echo ""
 echo "--- PreToolUse: Hosted stamps gate nothing; a self-hosted per-minute stamp denies without a request ---"
