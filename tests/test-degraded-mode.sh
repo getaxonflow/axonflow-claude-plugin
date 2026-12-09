@@ -1588,6 +1588,44 @@ done
 fresh; mkdir -p "$T/h/proj"; [ "$(decision "$(run_hook "$PRE" "$(cwd_json 'rm -rf *' "$T/h/proj")")")" != deny ] && pass "#166 hook: rm -rf * in a project runs" || fail "#166 hook denied rm -rf * in a project"
 fresh; [ "$(decision "$(run_hook "$PRE" "$(jq -cn '{tool_name: "Bash", tool_input: {command: "rm -rf ."}, session_id: "s-166", cwd: 5}')")")" != deny ] && pass "#166 hook: a numeric cwd is no directory" || fail "#166 hook: numeric cwd denied"
 
+echo "--- #172: a glob of wildcards, classes and dots names a protected directory's contents ---"
+# .[!.]*, .??*, ?*, [a-z]* in a protected directory match its entries (all
+# its dotfiles, or all of it), so they read like * and .*. A literal part
+# (*.pyc, .[!.]*.log, [.]cache) names specific entries and does not.
+for c in '.[!.]*' '.??*' './.[!.]*' '.[^.]*' '..?*' '?*' '[a-z]*' '[[:alpha:]]*' '.[[:alnum:]]*' '.[!.]*/'; do
+  want166 "a recursive rm of $c (in ~)" "$H" "rm -rf $c"
+done
+want166 "a recursive rm of .[!.]* (in ~)" /tmp 'cd ~ && rm -rf .[!.]*'
+want166 "a recursive rm of .[!.]* (in ~)" /tmp 'cd ~; rm -rf .[!.]*'
+want166 "a recursive rm of .[!.]* (in ~)" "$H" 'rm -fr -- .[!.]*'
+want166 "a recursive rm of .[!.]* (in ~)" "$H" 'sudo rm -rf .[!.]*'
+want166 "a recursive rm of [!.]* (in ~)" "$H" 'rm -rf {.,}[!.]*'
+for c in '~/.[!.]*' '$HOME/.??*' '/.[!.]*' '/usr/local/.??*' "$H/.[!.]*" '~/x/../.[!.]*'; do
+  want166 "a recursive rm of $c" /tmp "rm -rf $c"
+done
+want166 'a recursive rm of $HOME/.[^.]*' /tmp 'rm -rf ${HOME}/.[^.]*'
+want166 "a recursive rm of ~/.[!.]*" /tmp "bash -c 'rm -rf ~/.[!.]*'"
+# Every other check that reads * reads these the same way.
+want166 "a recursive chmod of .[!.]* (in ~)" "$H" 'chmod -R go-rwx .[!.]*'
+want166 "a recursive chown of .[!.]* (in ~)" "$H" 'chown -R me .[!.]*'
+want166 "a recursive rm of .[!.]* (in ~) (through xargs)" "$H" 'ls -d .[!.]* | xargs rm -rf'
+want166 "a find that deletes under .[!.]* (in ~)" "$H" 'find .[!.]* -delete'
+want166 "an rsync --delete into ?* (in ~)" "$H" 'rsync -a --delete /tmp/x/ ?*'
+# Controls: a literal part, a place that is not protected, or a command that
+# does not delete.
+for dc in "$H|rm -rf ./*.pyc" "$H|rm -rf .cache" "$H|rm -f ~/.*.swp" "$H|rm -f .zcompdump*" "/tmp|rm -rf ~/.cache/*" "/tmp|rm -rf ~/x/.[!.]*" \
+          "/tmp|rm -rf .[!.]*" "$H/proj|rm -rf .[!.]*" "$H/proj|rm -rf ?*" "$H|rm -rf ..." "$H|rm -rf .[!.]*.log" "$H|rm -rf [.]cache" "$H|rm -rf [" \
+          "$H|rm -rf ~/.[!.]*/x" "$H|ls .[!.]*" "$H|chmod 600 .??*" "$H|mv .[!.]* /tmp/" "$H|cp -r .[!.]* /tmp/b/" "$H|tar czf /tmp/d.tgz .[!.]*"; do
+  want166 "" "${dc%%|*}" "${dc#*|}"
+done
+o=$(bash -c '. "$1"; for w in ".[!.]*" ".??*" "..?*" "?*" "[a-z]*" "[[:alpha:]]*" "*"; do _axonflow_glob_only "$w" || echo "no:$w"; done; for w in "" . .. ... a "*.pyc" ".[!.]*.log" "[.]cache" "[" "[a" ".[!.]x"; do _axonflow_glob_only "$w" && echo "yes:$w"; done' _ "$LIB")
+[ -z "$o" ] && pass "#172 glob_only: wildcards, classes and dots only, with a wildcard or class" || fail "#172 glob_only: $o"
+for c in 'rm -rf .[!.]*' 'rm -rf .??*'; do
+  fresh; [ "$(decision "$(run_hook "$PRE" "$(cwd_json "$c" "$T/h")")")" = deny ] && pass "#172 hook denies in the home directory: $c" || fail "#172 hook did not deny in the home directory: $c"
+  fresh; [ "$(nojq_decision "$(printf '%s' "$(cwd_json "$c" "$T/h")" | env -i HOME="$T/h" PATH="$S/nojq" /bin/bash "$PRE" 2>/dev/null)")" = deny ] && pass "#172 hook, no jq, denies in the home directory: $c" || fail "#172 hook, no jq, did not deny: $c"
+done
+fresh; mkdir -p "$T/h/proj"; [ "$(decision "$(run_hook "$PRE" "$(cwd_json 'rm -rf .[!.]*' "$T/h/proj")")")" != deny ] && pass "#172 hook: rm -rf .[!.]* in a project runs" || fail "#172 hook denied rm -rf .[!.]* in a project"
+
 echo "--- redaction ---"
 for c in 'curl -H "X-Api-Key: 9f8e7d6c5b4a39281706" x' 'mysql -u root --password S3cretPassw0rd' 'mysql -pS3cretPassw0rd' \
          'psql postgres://admin:hunter2hunter2@db/x' 'curl -u admin:hunter2hunter2 x' 'echo eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.abcdefghijklmnop' \

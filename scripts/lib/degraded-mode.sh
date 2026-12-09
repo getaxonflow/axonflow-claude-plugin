@@ -84,11 +84,25 @@ _axonflow_firmlink_v() {
 }
 _axonflow_firmlink() { _axonflow_firmlink_v "$1"; printf '%s' "$_AXF_FL"; }
 
+# _axonflow_glob_only <name>: 0 when one path component is a pattern made
+# only of wildcards (* ?), bracket classes and dots, with at least one
+# wildcard or class: .[!.]*, .??*, ..?*, ?*, [a-z]*, [[:alpha:]]*. Such a
+# pattern names a directory's entries, not one entry, so it counts as the
+# directory's contents, like * and .* (#172). A literal letter, digit or
+# other character outside a class (*.pyc, .[!.]*.log, [.]cache) names
+# specific entries and does not count. No subshell.
+_axonflow_glob_only() {
+  local LC_ALL=C re='^([.*?]|\[[!^]?]?(\[:[a-z]+:]|[^]])*])+$'
+  case "$1" in *[\*\?\[]*) ;; *) return 1 ;; esac
+  [[ "$1" =~ $re ]]
+}
+
 # _axonflow_protected_target <word>: 0 when the (quote-stripped) word names /,
 # the home directory, /Users or /home or a user's home under them, or a
-# system directory. Trailing "/", "/*" and "/." are ignored, so "~/" and
-# "$HOME/*" count as the home directory. A path from ~ or $HOME is resolved
-# by text first, so ~/x/../* is ~/*. No subshell.
+# system directory. Trailing "/", "/*" and "/." are ignored, and so is a last
+# part made only of wildcards, classes and dots (_axonflow_glob_only), so
+# "~/", "$HOME/*" and "~/.[!.]*" count as the home directory. A path from ~
+# or $HOME is resolved by text first, so ~/x/../* is ~/*. No subshell.
 _axonflow_protected_target() {
   local t="$1" home="${HOME:-}" pre rest part out up=0 sp=0 oifs
   local -a parts kept
@@ -130,6 +144,7 @@ _axonflow_protected_target() {
       */.\*) t="${t%/.\*}" ;;
       */.) t="${t%/.}" ;;
       */) t="${t%/}" ;;
+      */*) _axonflow_glob_only "${t##*/}" || break; t="${t%/*}" ;;
       *) break ;;
     esac
     [ -n "$t" ] || { t="/"; break; }
